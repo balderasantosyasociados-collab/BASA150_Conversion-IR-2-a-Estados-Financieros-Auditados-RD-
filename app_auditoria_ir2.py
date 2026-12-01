@@ -576,10 +576,6 @@ def _df_cuadre_inicial() -> pd.DataFrame:
 
 
 def extraer_datos_archivo(archivo_subido: Any) -> dict[str, Any]:
-    """
-    Ejecuta extractores locales si existen (ej. `extractor_ir2`) y extrae CSV, Excel, TXT
-    o metadatos seguros de PDF/imágenes sin interrumpir el flujo.
-    """
     nombre = getattr(archivo_subido, "name", "documento_ir2")
     contenido_bytes = archivo_subido.getvalue()
     extension = Path(nombre).suffix.lower()
@@ -637,14 +633,19 @@ def extraer_datos_archivo(archivo_subido: Any) -> dict[str, Any]:
 
 
 def generar_excel_banco_entidad(id_fiscal: str, razon_social: str) -> bytes:
-    """Genera un archivo .xlsx con todos los períodos acumulados y el detalle del cuadre por período."""
     limpio = normalizar_id_fiscal(id_fiscal)
     banco = obtener_banco_acumulado_entidad(limpio)
     periodos = listar_periodos_entidad(limpio)
 
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df_banco = pd.DataFrame(banco) if banco else pd.DataFrame(columns=["Periodo", "Estado", "Total_Declarado", "Total_Ajustes", "Total_Auditado"])
+        df_banco = (
+            pd.DataFrame(banco)
+            if banco
+            else pd.DataFrame(
+                columns=["Periodo", "Estado", "Total_Declarado", "Total_Ajustes", "Total_Auditado"]
+            )
+        )
         df_banco.to_excel(writer, sheet_name="Banco_Periodos", index=False)
 
         filas_detalle = []
@@ -664,14 +665,20 @@ def generar_excel_banco_entidad(id_fiscal: str, razon_social: str) -> bytes:
                         "Saldo_Auditado": fila.get("Saldo_Auditado", 0.0),
                     }
                 )
-        df_det = pd.DataFrame(filas_detalle) if filas_detalle else pd.DataFrame(columns=["RNC_Cedula", "Periodo", "Cuenta", "Saldo_Declarado", "Ajuste_Auditoria", "Saldo_Auditado"])
+        df_det = (
+            pd.DataFrame(filas_detalle)
+            if filas_detalle
+            else pd.DataFrame(
+                columns=["RNC_Cedula", "Periodo", "Cuenta", "Saldo_Declarado", "Ajuste_Auditoria", "Saldo_Auditado"]
+            )
+        )
         df_det.to_excel(writer, sheet_name="Detalle_Cuentas", index=False)
 
     return output.getvalue()
 
 
 # ==============================================================================
-# 6. GESTIÓN DE ESTADO Y AUTOGUARDADO EN CADA CLIC / TAB / MOVIMIENTO
+# 6. GESTIÓN DE ESTADO SEGURA (CERO STREAMLITWIDGETALREADYINSTANTIATEDERROR)
 # ==============================================================================
 def inicializar_estado() -> None:
     inicializar_bd()
@@ -690,10 +697,26 @@ def inicializar_estado() -> None:
         "df_cuadre": _df_cuadre_inicial(),
         "ultimo_hash_guardado": "",
         "ultimo_timestamp_guardado": "",
+        "_parches_widgets": {},
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+
+def _programar_parche_widget(clave_widget: str, valor: Any) -> None:
+    """Agenda un cambio de valor para aplicarse ANTES de instanciar el widget."""
+    parches = dict(st.session_state.get("_parches_widgets", {}))
+    parches[clave_widget] = valor
+    st.session_state["_parches_widgets"] = parches
+
+
+def _aplicar_parches_widgets() -> None:
+    """Aplica todos los valores programados a claves de widgets antes de crearlos."""
+    parches = dict(st.session_state.get("_parches_widgets", {}))
+    for clave, valor in parches.items():
+        st.session_state[clave] = valor
+    st.session_state["_parches_widgets"] = {}
 
 
 def _construir_payload() -> dict[str, Any]:
@@ -741,11 +764,11 @@ def autoguardar_ahora(accion_log: str = "AUTOGUARDADO", detalle_log: str = "") -
 
 
 def on_cambio_campo_o_tab() -> None:
-    """Disparado en cada salida de campo con Tab, clic fuera o cambio de selección."""
+    """Disparado al moverse con Tab, clic fuera o cambiar de campo."""
     autoguardar_ahora(accion_log="CAMBIO_CLIC_TAB", detalle_log="Guardado automático en cambio de foco/campo.")
 
 
-def cargar_entidad_y_periodo(id_fiscal: str, periodo_fiscal: str | None = None) -> None:
+def cargar_entidad_y_periodo(id_fiscal: str, periodo_fiscal: str | None = None, programar_widgets: bool = True) -> None:
     limpio = normalizar_id_fiscal(id_fiscal)
     if not limpio:
         return
@@ -756,19 +779,16 @@ def cargar_entidad_y_periodo(id_fiscal: str, periodo_fiscal: str | None = None) 
         or (periodos[0]["periodo_fiscal"] if periodos else st.session_state.get("periodo_fiscal", "31 de diciembre de 2025"))
     )
 
-    st.session_state["rnc_empresa"] = limpio
-    st.session_state["periodo_fiscal"] = periodo_objetivo
-
     exp = cargar_expediente_periodo(limpio, periodo_objetivo)
     if exp is not None:
         datos = exp.get("datos", {})
-        st.session_state["razon_social_empresa"] = datos.get("razon_social", "") or st.session_state.get("razon_social_empresa", "")
-        st.session_state["estado_dgii"] = datos.get("estado_dgii", "") or st.session_state.get("estado_dgii", "")
-        st.session_state["estado_expediente"] = exp.get("estado_expediente", "EN_PROCESO")
-        st.session_state["cpa_nombre"] = datos.get("cpa_nombre", st.session_state.get("cpa_nombre", ""))
-        st.session_state["cpa_exequatur"] = datos.get("cpa_exequatur", "")
-        st.session_state["cpa_icpard"] = datos.get("cpa_icpard", "")
-        st.session_state["notas_expediente"] = exp.get("notas_periodo", "")
+        razon_val = datos.get("razon_social", "") or st.session_state.get("razon_social_empresa", "")
+        estado_dgii_val = datos.get("estado_dgii", "") or st.session_state.get("estado_dgii", "")
+        estado_exp_val = exp.get("estado_expediente", "EN_PROCESO")
+        cpa_nom_val = datos.get("cpa_nombre", st.session_state.get("cpa_nombre", ""))
+        cpa_exeq_val = datos.get("cpa_exequatur", "")
+        cpa_icp_val = datos.get("cpa_icpard", "")
+        notas_val = exp.get("notas_periodo", "")
         st.session_state["archivo_origen_actual"] = exp.get("archivo_origen", "")
         st.session_state["datos_extraidos"] = datos.get("datos_extraidos", {})
         cuadre = datos.get("cuadre_contable", [])
@@ -776,41 +796,95 @@ def cargar_entidad_y_periodo(id_fiscal: str, periodo_fiscal: str | None = None) 
         st.session_state["ultimo_hash_guardado"] = exp.get("hash_contenido", "")
         st.session_state["ultimo_timestamp_guardado"] = exp.get("actualizado_en", "")
     else:
-        st.session_state["estado_expediente"] = "EN_PROCESO"
-        st.session_state["notas_expediente"] = ""
+        razon_val = st.session_state.get("razon_social_empresa", "")
+        estado_dgii_val = st.session_state.get("estado_dgii", "")
+        estado_exp_val = "EN_PROCESO"
+        cpa_nom_val = st.session_state.get("cpa_nombre", "")
+        cpa_exeq_val = st.session_state.get("cpa_exequatur", "")
+        cpa_icp_val = st.session_state.get("cpa_icpard", "")
+        notas_val = ""
         st.session_state["archivo_origen_actual"] = ""
         st.session_state["datos_extraidos"] = {}
         st.session_state["df_cuadre"] = _df_cuadre_inicial()
         st.session_state["ultimo_hash_guardado"] = ""
 
+    if programar_widgets:
+        _programar_parche_widget("rnc_empresa", limpio)
+        _programar_parche_widget("razon_social_empresa", razon_val)
+        _programar_parche_widget("estado_dgii", estado_dgii_val)
+        _programar_parche_widget("periodo_fiscal", periodo_objetivo)
+        _programar_parche_widget("estado_expediente", estado_exp_val)
+        _programar_parche_widget("cpa_nombre", cpa_nom_val)
+        _programar_parche_widget("cpa_exequatur", cpa_exeq_val)
+        _programar_parche_widget("cpa_icpard", cpa_icp_val)
+        _programar_parche_widget("notas_expediente", notas_val)
+    else:
+        st.session_state["rnc_empresa"] = limpio
+        st.session_state["razon_social_empresa"] = razon_val
+        st.session_state["estado_dgii"] = estado_dgii_val
+        st.session_state["periodo_fiscal"] = periodo_objetivo
+        st.session_state["estado_expediente"] = estado_exp_val
+        st.session_state["cpa_nombre"] = cpa_nom_val
+        st.session_state["cpa_exequatur"] = cpa_exeq_val
+        st.session_state["cpa_icpard"] = cpa_icp_val
+        st.session_state["notas_expediente"] = notas_val
 
-def on_validar_rnc() -> None:
-    """Valida RNC/Cédula contra padrón DGII y completa Razón Social automáticamente."""
+
+def ejecutar_validacion_rnc(desde_callback_widget: bool = False) -> None:
+    """
+    Valida RNC/Cédula contra padrón DGII y completa Razón Social sin modificar
+    claves de widgets ya instanciados en el ciclo actual.
+    """
     limpio = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
-    st.session_state["rnc_empresa"] = limpio
     if not limpio:
         return
 
     periodos_previos = listar_periodos_entidad(limpio)
-    if periodos_previos:
-        cargar_entidad_y_periodo(limpio, periodos_previos[0]["periodo_fiscal"])
+    periodo_previo = periodos_previos[0]["periodo_fiscal"] if periodos_previos else None
 
     try:
         info_dgii = buscar_dgii_por_rnc(limpio)
-        if info_dgii:
-            st.session_state["razon_social_empresa"] = info_dgii["razon_social"]
-            st.session_state["estado_dgii"] = info_dgii["estado"]
-            registrar_entidad_o_actualizar(
-                id_fiscal=limpio,
-                razon_social=info_dgii["razon_social"],
-                nombre_comercial=info_dgii["nombre_comercial"],
-                estado_dgii=info_dgii["estado"],
-            )
-            autoguardar_ahora("VALIDAR_DGII", f"RNC {limpio} validado ({info_dgii['estado']})")
-        else:
-            st.session_state["estado_dgii"] = "NO_ENCONTRADO"
     except Exception as exc:
-        st.session_state["estado_dgii"] = f"ERROR_DGII: {exc}"
+        info_dgii = None
+        estado_res = f"ERROR_DGII: {exc}"
+    else:
+        estado_res = info_dgii["estado"] if info_dgii else "NO_ENCONTRADO"
+
+    razon_res = (
+        info_dgii["razon_social"]
+        if info_dgii
+        else st.session_state.get("razon_social_empresa", "")
+    )
+
+    if info_dgii:
+        registrar_entidad_o_actualizar(
+            id_fiscal=limpio,
+            razon_social=info_dgii["razon_social"],
+            nombre_comercial=info_dgii["nombre_comercial"],
+            estado_dgii=info_dgii["estado"],
+        )
+
+    if desde_callback_widget:
+        if periodo_previo:
+            cargar_entidad_y_periodo(limpio, periodo_previo, programar_widgets=False)
+        st.session_state["rnc_empresa"] = limpio
+        if info_dgii:
+            st.session_state["razon_social_empresa"] = razon_res
+        st.session_state["estado_dgii"] = estado_res
+        autoguardar_ahora("VALIDAR_DGII", f"RNC {limpio} validado ({estado_res})")
+    else:
+        if periodo_previo:
+            cargar_entidad_y_periodo(limpio, periodo_previo, programar_widgets=True)
+        _programar_parche_widget("rnc_empresa", limpio)
+        if info_dgii:
+            _programar_parche_widget("razon_social_empresa", razon_res)
+        _programar_parche_widget("estado_dgii", estado_res)
+        autoguardar_ahora("VALIDAR_DGII", f"RNC {limpio} validado ({estado_res})")
+        st.rerun()
+
+
+def on_validar_rnc() -> None:
+    ejecutar_validacion_rnc(desde_callback_widget=True)
 
 
 def on_seleccionar_coincidencia_dgii() -> None:
@@ -819,7 +893,7 @@ def on_seleccionar_coincidencia_dgii() -> None:
     if " | " in seleccion:
         rnc_sel, razon_sel = seleccion.split(" | ", 1)
         limpio = normalizar_id_fiscal(rnc_sel)
-        cargar_entidad_y_periodo(limpio, st.session_state.get("periodo_fiscal"))
+        cargar_entidad_y_periodo(limpio, st.session_state.get("periodo_fiscal"), programar_widgets=False)
         st.session_state["rnc_empresa"] = limpio
         st.session_state["razon_social_empresa"] = razon_sel.strip()
         st.session_state["estado_dgii"] = "ACTIVO"
@@ -827,9 +901,10 @@ def on_seleccionar_coincidencia_dgii() -> None:
 
 
 # ==============================================================================
-# 7. BARRA LATERAL: ENTIDAD, BÚSQUEDA BIDIRECCIONAL DGII, PERÍODOS Y CPA
+# 7. INICIALIZACIÓN Y BARRA LATERAL: ENTIDAD, DGII, PERÍODOS Y CPA
 # ==============================================================================
 inicializar_estado()
+_aplicar_parches_widgets()
 
 with st.sidebar:
     st.header("🏢 Datos de la Entidad y CPA")
@@ -849,7 +924,7 @@ with st.sidebar:
             rnc_bd = elegido_cliente.split(" | ", 1)[0].strip()
             if rnc_bd != normalizar_id_fiscal(st.session_state.get("rnc_empresa", "")):
                 autoguardar_ahora("CAMBIO_CLIENTE", f"Guardado previo antes de abrir {rnc_bd}")
-                cargar_entidad_y_periodo(rnc_bd)
+                cargar_entidad_y_periodo(rnc_bd, programar_widgets=True)
                 st.rerun()
 
     st.text_input(
@@ -862,11 +937,11 @@ with st.sidebar:
     col_v1, col_v2 = st.columns([3, 1])
     with col_v1:
         if st.button("🔍 Validar RNC / DGII", use_container_width=True):
-            on_validar_rnc()
+            ejecutar_validacion_rnc(desde_callback_widget=False)
     with col_v2:
         if st.button("🔄", help="Forzar actualización padrón DGII (automático cada 20 min)"):
             cargar_padron_dgii.clear()
-            on_validar_rnc()
+            ejecutar_validacion_rnc(desde_callback_widget=False)
             st.toast("Padrón oficial DGII sincronizado.")
 
     rnc_digitos = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
@@ -937,7 +1012,7 @@ with st.sidebar:
             )
             if per_elegido != per_actual:
                 autoguardar_ahora("CAMBIO_PERIODO", f"Guardado previo antes de abrir {per_elegido}")
-                cargar_entidad_y_periodo(rnc_digitos, per_elegido)
+                cargar_entidad_y_periodo(rnc_digitos, per_elegido, programar_widgets=True)
                 st.rerun()
 
         st.selectbox(
@@ -1058,7 +1133,7 @@ with tab3:
                 per_limpio = (nuevo_per or "").strip()
                 if per_limpio:
                     autoguardar_ahora("GUARDAR_PREVIO", f"Guardado antes de acumular {per_limpio}")
-                    cargar_entidad_y_periodo(rnc_banco, per_limpio)
+                    cargar_entidad_y_periodo(rnc_banco, per_limpio, programar_widgets=True)
                     autoguardar_ahora("ACUMULAR_PERIODO", f"Período '{per_limpio}' agregado al banco.")
                     st.rerun()
 
@@ -1079,7 +1154,7 @@ with tab3:
             with col_b1:
                 if st.button("✏️ Cargar y Editar", use_container_width=True):
                     autoguardar_ahora("GUARDAR_PREVIO", f"Guardado antes de editar {per_gestion}")
-                    cargar_entidad_y_periodo(rnc_banco, per_gestion)
+                    cargar_entidad_y_periodo(rnc_banco, per_gestion, programar_widgets=True)
                     st.rerun()
 
             with col_b2:
@@ -1090,7 +1165,7 @@ with tab3:
                         st.session_state["datos_extraidos"] = sanear_json(datos_base.get("datos_extraidos", {}))
                         cuadre_base = datos_base.get("cuadre_contable", [])
                         st.session_state["df_cuadre"] = pd.DataFrame(cuadre_base) if cuadre_base else _df_cuadre_inicial()
-                        st.session_state["notas_expediente"] = datos_base.get("notas_expediente", "")
+                        _programar_parche_widget("notas_expediente", datos_base.get("notas_expediente", ""))
                         autoguardar_ahora(
                             "CLONAR_PERIODO",
                             f"Clonado contenido desde período '{per_gestion}' hacia '{st.session_state.get('periodo_fiscal')}'.",
@@ -1109,15 +1184,15 @@ with tab3:
                     use_container_width=True,
                 ):
                     if eliminar_periodo_expediente(rnc_banco, per_gestion):
-                        st.session_state["chk_confirmar_borrado_periodo"] = False
+                        _programar_parche_widget("chk_confirmar_borrado_periodo", False)
                         restantes = listar_periodos_entidad(rnc_banco)
                         if restantes:
-                            cargar_entidad_y_periodo(rnc_banco, restantes[0]["periodo_fiscal"])
+                            cargar_entidad_y_periodo(rnc_banco, restantes[0]["periodo_fiscal"], programar_widgets=True)
                         else:
                             st.session_state["datos_extraidos"] = {}
                             st.session_state["df_cuadre"] = _df_cuadre_inicial()
-                            st.session_state["notas_expediente"] = ""
                             st.session_state["archivo_origen_actual"] = ""
+                            _programar_parche_widget("notas_expediente", "")
                         st.success(f"Período '{per_gestion}' eliminado del banco.")
                         st.rerun()
 
