@@ -1,9 +1,12 @@
+import ast
 import hashlib
 import importlib
 import io
 import json
 import math
+import os
 import re
+import shutil
 import sqlite3
 import zipfile
 from datetime import datetime
@@ -15,18 +18,57 @@ import requests
 import streamlit as st
 
 # ==============================================================================
-# 1. CONFIGURACIÓN GENERAL Y ESTILO DE ALTA LEGIBILIDAD
+# 1. CONFIGURACIÓN GENERAL (HASTA 10 GB) Y ESTILO DE ALTA LEGIBILIDAD
 # ==============================================================================
+MAX_UPLOAD_MB = 10240  # 10 GB
+BASE_DIR = Path(".")
+CONFIG_DIR = BASE_DIR / ".streamlit"
+CONFIG_FILE = CONFIG_DIR / "config.toml"
+DATA_DIR = BASE_DIR / "data"
+BACKUP_DIR = DATA_DIR / "backups"
+PLANTILLAS_DIR = DATA_DIR / "plantillas_ir2"
+DB_PATH = DATA_DIR / "auditoria_expedientes.db"
+ESTADOS_EXPEDIENTE = ["BORRADOR", "EN_PROCESO", "EN_REVISION", "AUDITADO", "CERRADO"]
+
+MODELOS_INFORME_ICPARD = [
+    "Entidades Privadas No Cotizadas (Marco de Imagen Fiel · NIIF / NIIF para PYMES)",
+    "Entidades No Cotizadas con Marco de Cumplimiento con Fines Generales",
+    "Entidades Cotizadas / Listadas (Opinión Limpia + NIA 701 / NIA 720)",
+    "Estados Financieros Consolidados (Entidades Cotizadas / Grupo + Anexo NIA 720)",
+]
+
+
+def asegurar_config_10gb() -> None:
+    """Garantiza que .streamlit/config.toml tenga maxUploadSize = 10240 (10 GB)."""
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        if CONFIG_FILE.exists():
+            contenido = CONFIG_FILE.read_text(encoding="utf-8")
+            if "maxUploadSize" not in contenido:
+                if "[server]" in contenido:
+                    contenido = contenido.replace("[server]", f"[server]\nmaxUploadSize = {MAX_UPLOAD_MB}", 1)
+                else:
+                    contenido = f"{contenido.rstrip()}\n\n[server]\nmaxUploadSize = {MAX_UPLOAD_MB}\n"
+                CONFIG_FILE.write_text(contenido, encoding="utf-8")
+        else:
+            CONFIG_FILE.write_text(
+                f"[server]\nmaxUploadSize = {MAX_UPLOAD_MB}\nheadless = false\n",
+                encoding="utf-8",
+            )
+    except Exception:
+        pass
+
+
+asegurar_config_10gb()
+
 st.set_page_config(
-    page_title="Sistema Integral de Auditoría y EEFF Auditados (IR-2 / NIIF / NIA - RD)",
+    page_title="Sistema Integral de Auditoría, IR-2 y EEFF (NIIF / NIA / ICPARD - RD)",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 DGII_ZIP_URL = "https://dgii.gov.do/app/WebApps/Consultas/RNC/DGII_RNC.zip"
-DB_PATH = Path("data/auditoria_expedientes.db")
-ESTADOS_EXPEDIENTE = ["BORRADOR", "EN_PROCESO", "EN_REVISION", "AUDITADO", "CERRADO"]
 
 st.markdown(
     """
@@ -37,7 +79,7 @@ st.markdown(
         }
         section[data-testid="stSidebar"] {
             background-color: #ffffff;
-            border-right: 1px solid #e5e7eb;
+            border-right: 1px solid #d1d5db;
         }
         h1, h2, h3, h4, label, p, span, div {
             color: #111827;
@@ -46,6 +88,22 @@ st.markdown(
             background-color: #ffffff !important;
             color: #111827 !important;
         }
+        .report-sheet {
+            background-color: #ffffff;
+            color: #111827;
+            border: 1px solid #d1d5db;
+            border-radius: 8px;
+            padding: 20px;
+            margin-bottom: 16px;
+        }
+        @media print {
+            section[data-testid="stSidebar"], .stTabs [data-baseweb="tab-list"], .stButton, .stDownloadButton, header {
+                display: none !important;
+            }
+            .stApp {
+                background-color: #ffffff !important;
+            }
+        }
     </style>
     """,
     unsafe_allow_html=True,
@@ -53,7 +111,7 @@ st.markdown(
 
 
 # ==============================================================================
-# 2. SANEAMIENTO, NORMALIZACIÓN FISCAL Y HUELLA SHA-256
+# 2. UTILIDADES NUMÉRICAS (FILTRO >= 0.01, REDONDEO SIN DECIMALES) Y SHA-256
 # ==============================================================================
 def normalizar_id_fiscal(valor: Any) -> str:
     return "".join(ch for ch in str(valor or "") if ch.isdigit())
@@ -86,6 +144,87 @@ def calcular_hash_contenido(payload: dict[str, Any]) -> str:
     saneado = sanear_json(payload)
     canonico = json.dumps(saneado, ensure_ascii=False, sort_keys=True, allow_nan=False)
     return hashlib.sha256(canonico.encode("utf-8")).hexdigest()
+
+
+def parsear_monto_bruto(texto_num: Any) -> float:
+    if texto_num is None:
+        return 0.0
+    if isinstance(texto_num, (int, float)):
+        val = float(texto_num)
+        return 0.0 if (math.isnan(val) or math.isinf(val)) else val
+
+    limpio = (
+        str(texto_num)
+        .strip()
+        .replace("RD$", "")
+        .replace("US$", "")
+        .replace("$", "")
+        .replace("Α", "A")
+        .strip()
+    )
+    if not limpio:
+        return 0.0
+
+    negativo = False
+    if limpio.startswith("(") and limpio.endswith(")"):
+        negativo = True
+        limpio = limpio[1:-1].strip()
+    if limpio.startswith("-"):
+        negativo = True
+        limpio = limpio[1:].strip()
+
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})*(?:\.\d+)?", limpio):
+        limpio = limpio.replace(",", "")
+    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})*(?:,\d+)?", limpio):
+        if "," in limpio:
+            p_ent, p_dec = limpio.rsplit(",", 1)
+            limpio = p_ent.replace(".", "") + "." + p_dec
+        else:
+            limpio = limpio.replace(".", "")
+    else:
+        limpio = limpio.replace(",", "")
+
+    try:
+        val = float(limpio)
+        if math.isnan(val) or math.isinf(val):
+            return 0.0
+        return -val if negativo else val
+    except ValueError:
+        return 0.0
+
+
+def filtrar_y_redondear_sin_decimales(
+    df: pd.DataFrame,
+    columnas_monto: list[str],
+    umbral_minimo: float = 0.01,
+) -> pd.DataFrame:
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        return df.copy() if isinstance(df, pd.DataFrame) else pd.DataFrame()
+
+    out = df.copy()
+    col_ref = None
+    for cand in ["Monto_Ajustado", "Monto_Base", "Monto", "Saldo_En_Situacion", "Valor"]:
+        if cand in out.columns:
+            col_ref = cand
+            break
+    if col_ref is None and columnas_monto:
+        col_ref = columnas_monto[0]
+
+    if col_ref is not None:
+        vals_ref = pd.to_numeric(out[col_ref], errors="coerce").fillna(0.0)
+        out = out[vals_ref.abs() >= umbral_minimo].copy()
+
+    for col in columnas_monto:
+        if col in out.columns:
+            serie = pd.to_numeric(out[col], errors="coerce").fillna(0.0)
+            out[col] = serie.apply(lambda x: int(round(float(x))))
+
+    return out.reset_index(drop=True)
+
+
+def fmt_entero(val: Any) -> str:
+    num = parsear_monto_bruto(val)
+    return f"{int(round(num)):,}"
 
 
 # ==============================================================================
@@ -155,7 +294,9 @@ def buscar_dgii_por_nombre(texto: str, limite: int = 30) -> pd.DataFrame:
 # 4. MOTOR DE BASE DE DATOS SQLITE (MULTI-ENTIDAD, BANCO MULTI-PERÍODO Y LOG)
 # ==============================================================================
 def _get_conn() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    PLANTILLAS_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -201,6 +342,15 @@ def inicializar_bd() -> None:
                 accion TEXT NOT NULL,
                 detalle TEXT NOT NULL DEFAULT '',
                 registrado_en TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS plantillas_ir2 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nombre_plantilla TEXT UNIQUE NOT NULL,
+                descripcion TEXT NOT NULL DEFAULT '',
+                origen_archivo TEXT NOT NULL DEFAULT '',
+                estructura_json TEXT NOT NULL DEFAULT '{}',
+                actualizado_en TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_periodos_fiscal
@@ -397,30 +547,35 @@ def obtener_banco_acumulado_entidad(id_fiscal: str) -> list[dict[str, Any]]:
         esf_rows = datos.get("estado_situacion", []) or []
         er_rows = datos.get("estado_resultados", []) or []
         tot_act = sum(
-            float(x.get("Monto_Ajustado") or x.get("Monto_Base") or 0.0)
+            parsear_monto_bruto(x.get("Monto_Ajustado") if x.get("Monto_Ajustado") is not None else x.get("Monto_Base", 0))
             for x in esf_rows
             if str(x.get("Tipo_Elemento", "")).upper().startswith("ACTIVO")
         )
         tot_ing = sum(
-            float(x.get("Monto_Ajustado") or x.get("Monto_Base") or 0.0)
+            parsear_monto_bruto(x.get("Monto_Ajustado") if x.get("Monto_Ajustado") is not None else x.get("Monto_Base", 0))
             for x in er_rows
             if str(x.get("Rubro", "")).upper() == "INGRESO"
         )
-        tot_cos_gas = sum(
-            float(x.get("Monto_Ajustado") or x.get("Monto_Base") or 0.0)
+        tot_cos = sum(
+            parsear_monto_bruto(x.get("Monto_Ajustado") if x.get("Monto_Ajustado") is not None else x.get("Monto_Base", 0))
             for x in er_rows
-            if str(x.get("Rubro", "")).upper() in ("COSTO", "GASTO")
+            if str(x.get("Rubro", "")).upper() == "COSTO"
         )
-        resultado_neto = tot_ing - tot_cos_gas
+        tot_gas = sum(
+            parsear_monto_bruto(x.get("Monto_Ajustado") if x.get("Monto_Ajustado") is not None else x.get("Monto_Base", 0))
+            for x in er_rows
+            if str(x.get("Rubro", "")).upper() == "GASTO"
+        )
+        resultado_neto = tot_ing - tot_cos - tot_gas
 
         banco.append(
             {
                 "Periodo": p["periodo_fiscal"],
                 "Estado": p["estado_expediente"],
                 "Archivo_Origen": p["archivo_origen"] or "—",
-                "Total_Activos": round(tot_act, 2),
-                "Total_Ingresos": round(tot_ing, 2),
-                "Resultado_Neto": round(resultado_neto, 2),
+                "Total_Activos": int(round(tot_act)),
+                "Total_Ingresos": int(round(tot_ing)),
+                "Resultado_Neto": int(round(resultado_neto)),
                 "Notas": p["notas_periodo"] or "",
                 "Actualizado_En": p["actualizado_en"],
             }
@@ -541,7 +696,7 @@ def autoguardar_expediente_bd(
     return {"guardado": True, "hash": nuevo_hash, "timestamp": ahora}
 
 
-def obtener_bitacora(id_fiscal: str, periodo_fiscal: str = "", limite: int = 40) -> list[dict[str, Any]]:
+def obtener_bitacora(id_fiscal: str, periodo_fiscal: str = "", limite: int = 50) -> list[dict[str, Any]]:
     inicializar_bd()
     limpio = normalizar_id_fiscal(id_fiscal)
     if not limpio:
@@ -568,207 +723,263 @@ def obtener_bitacora(id_fiscal: str, periodo_fiscal: str = "", limite: int = 40)
     return [dict(r) for r in filas]
 
 
-# ==============================================================================
-# 5. EXTRACCIÓN PÁGINA POR PÁGINA CON % DE CARGA
-# ==============================================================================
-def _parsear_monto_es(texto_num: str) -> float:
-    limpio = texto_num.strip().replace("RD$", "").replace("US$", "").replace("$", "").strip()
-    if not limpio:
-        return 0.0
-    negativo = False
-    if limpio.startswith("(") and limpio.endswith(")"):
-        negativo = True
-        limpio = limpio[1:-1].strip()
-    if limpio.startswith("-"):
-        negativo = True
-        limpio = limpio[1:].strip()
-    if re.fullmatch(r"\d{1,3}(?:,\d{3})*\.\d{2}", limpio):
-        limpio = limpio.replace(",", "")
-    elif re.fullmatch(r"\d{1,3}(?:\.\d{3})*\.\d{2}", limpio):
-        partes = limpio.rsplit(".", 1)
-        limpio = partes[0].replace(".", "") + "." + partes[1]
-    else:
-        limpio = limpio.replace(",", "")
+def guardar_plantilla_ir2_bd(
+    nombre_plantilla: str,
+    descripcion: str,
+    origen_archivo: str,
+    estructura: dict[str, Any],
+) -> None:
+    inicializar_bd()
+    ahora = datetime.now().isoformat(timespec="seconds")
+    nombre = (nombre_plantilla or "").strip() or "Plantilla_IR2_Estandar"
+    saneado = sanear_json(estructura)
+    with _get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO plantillas_ir2 (nombre_plantilla, descripcion, origen_archivo, estructura_json, actualizado_en)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(nombre_plantilla) DO UPDATE SET
+                descripcion = excluded.descripcion,
+                origen_archivo = excluded.origen_archivo,
+                estructura_json = excluded.estructura_json,
+                actualizado_en = excluded.actualizado_en
+            """,
+            (nombre, descripcion.strip(), origen_archivo.strip(), json.dumps(saneado, ensure_ascii=False), ahora),
+        )
+
+
+def listar_plantillas_ir2_bd() -> list[dict[str, Any]]:
+    inicializar_bd()
+    with _get_conn() as conn:
+        filas = conn.execute(
+            "SELECT id, nombre_plantilla, descripcion, origen_archivo, actualizado_en FROM plantillas_ir2 ORDER BY actualizado_en DESC"
+        ).fetchall()
+    return [dict(r) for r in filas]
+
+
+def cargar_plantilla_ir2_bd(nombre_plantilla: str) -> dict[str, Any] | None:
+    inicializar_bd()
+    with _get_conn() as conn:
+        fila = conn.execute(
+            "SELECT * FROM plantillas_ir2 WHERE nombre_plantilla = ?", (nombre_plantilla,)
+        ).fetchone()
+    if not fila:
+        return None
+    d = dict(fila)
     try:
-        val = float(limpio)
-        return -val if negativo else val
-    except ValueError:
-        return 0.0
+        d["estructura"] = json.loads(d.pop("estructura_json") or "{}")
+    except json.JSONDecodeError:
+        d["estructura"] = {}
+    return d
 
 
-def extraer_documento_pagina_a_pagina(
-    archivo_subido: Any,
+# ==============================================================================
+# 5. CARGA MULTIFORMATO Y MULTIDOCUMENTO PÁGINA A PÁGINA CON % DE CARGA
+# ==============================================================================
+def _extraer_texto_docx(contenido_bytes: bytes) -> str:
+    try:
+        docx_mod = importlib.import_module("docx")
+        doc = docx_mod.Document(io.BytesIO(contenido_bytes))
+        partes = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                celdas = [c.text.strip().replace("\n", " ") for c in row.cells]
+                if any(celdas):
+                    partes.append(" | ".join(celdas))
+        return "\n".join(partes)
+    except Exception:
+        with zipfile.ZipFile(io.BytesIO(contenido_bytes)) as zf:
+            xml_data = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+            limpio = re.sub(r"<[^>]+>", " ", xml_data)
+            return re.sub(r"\s+", " ", limpio).strip()
+
+
+def extraer_multiples_documentos_pagina_a_pagina(
+    archivos_subidos: list[Any],
     progress_bar: Any = None,
     status_placeholder: Any = None,
 ) -> dict[str, Any]:
-    nombre = getattr(archivo_subido, "name", "documento_cargado")
-    contenido_bytes = archivo_subido.getvalue()
-    extension = Path(nombre).suffix.lower()
-    sha256_doc = hashlib.sha256(contenido_bytes).hexdigest()
+    lista_archivos = archivos_subidos if isinstance(archivos_subidos, list) else [archivos_subidos]
+    total_arch = max(len(lista_archivos), 1)
 
-    paginas: list[dict[str, Any]] = []
+    paginas_totales: list[dict[str, Any]] = []
     registros_tabla: list[dict[str, Any]] = []
+    nombres_archivos: list[str] = []
+    hashes_archivos: list[str] = []
+    tamano_total = 0
 
-    if progress_bar is not None:
-        progress_bar.progress(10)
-    if status_placeholder is not None:
-        status_placeholder.caption(f"Cargando archivo '{nombre}'... 10%")
+    for idx_arch, archivo in enumerate(lista_archivos):
+        nombre = getattr(archivo, "name", f"documento_{idx_arch + 1}")
+        nombres_archivos.append(nombre)
+        contenido_bytes = archivo.getvalue()
+        tamano_total += len(contenido_bytes)
+        hashes_archivos.append(hashlib.sha256(contenido_bytes).hexdigest())
+        extension = Path(nombre).suffix.lower()
 
-    if extension == ".pdf":
-        fitz_mod = None
-        pdfplumber_mod = None
-        try:
-            fitz_mod = importlib.import_module("fitz")
-        except Exception:
+        base_pct = int((idx_arch / total_arch) * 90) + 5
+        if progress_bar is not None:
+            progress_bar.progress(min(95, base_pct))
+        if status_placeholder is not None:
+            status_placeholder.caption(f"Procesando archivo {idx_arch + 1}/{total_arch}: '{nombre}'... {min(95, base_pct)}%")
+
+        paginas_arch: list[dict[str, Any]] = []
+        if extension == ".pdf":
             fitz_mod = None
-        if fitz_mod is None:
+            pdfplumber_mod = None
             try:
-                pdfplumber_mod = importlib.import_module("pdfplumber")
+                fitz_mod = importlib.import_module("fitz")
             except Exception:
-                pdfplumber_mod = None
+                fitz_mod = None
+            if fitz_mod is None:
+                try:
+                    pdfplumber_mod = importlib.import_module("pdfplumber")
+                except Exception:
+                    pdfplumber_mod = None
 
-        if fitz_mod is not None:
-            doc = fitz_mod.open(stream=contenido_bytes, filetype="pdf")
-            total_p = max(len(doc), 1)
-            for idx, page in enumerate(doc, start=1):
-                texto_p = page.get_text("text") or ""
-                pix = page.get_pixmap(dpi=130)
-                img_bytes = pix.tobytes("png")
-                paginas.append(
-                    {
-                        "pagina": idx,
-                        "total_paginas": total_p,
-                        "texto": texto_p.strip(),
-                        "imagen_png": img_bytes,
-                    }
-                )
-                pct = min(95, 10 + int((idx / total_p) * 85))
-                if progress_bar is not None:
-                    progress_bar.progress(pct)
-                if status_placeholder is not None:
-                    status_placeholder.caption(f"Procesando página {idx} de {total_p}... {pct}%")
-            doc.close()
-        elif pdfplumber_mod is not None:
-            with pdfplumber_mod.open(io.BytesIO(contenido_bytes)) as pdf:
-                total_p = max(len(pdf.pages), 1)
-                for idx, page in enumerate(pdf.pages, start=1):
-                    texto_p = page.extract_text() or ""
-                    paginas.append(
+            if fitz_mod is not None:
+                doc = fitz_mod.open(stream=contenido_bytes, filetype="pdf")
+                total_p = max(len(doc), 1)
+                for p_i, page in enumerate(doc, start=1):
+                    texto_p = page.get_text("text") or ""
+                    pix = page.get_pixmap(dpi=125)
+                    paginas_arch.append(
                         {
-                            "pagina": idx,
-                            "total_paginas": total_p,
+                            "archivo": nombre,
+                            "pagina_archivo": p_i,
+                            "total_paginas_archivo": total_p,
                             "texto": texto_p.strip(),
+                            "imagen_png": pix.tobytes("png"),
+                        }
+                    )
+                doc.close()
+            elif pdfplumber_mod is not None:
+                with pdfplumber_mod.open(io.BytesIO(contenido_bytes)) as pdf:
+                    total_p = max(len(pdf.pages), 1)
+                    for p_i, page in enumerate(pdf.pages, start=1):
+                        paginas_arch.append(
+                            {
+                                "archivo": nombre,
+                                "pagina_archivo": p_i,
+                                "total_paginas_archivo": total_p,
+                                "texto": (page.extract_text() or "").strip(),
+                                "imagen_png": None,
+                            }
+                        )
+            else:
+                texto_raw = contenido_bytes.decode("latin-1", errors="ignore")
+                bloques = texto_raw.split("Page ")
+                total_p = max(len(bloques), 1)
+                for p_i, blk in enumerate(bloques, start=1):
+                    lineas_limpias = [
+                        ln.strip()
+                        for ln in re.findall(r"[A-Za-zÁÉÍÓÚáéíóúÑñ0-9,.\-$/():\s]{3,}", blk)
+                        if ln.strip()
+                    ]
+                    paginas_arch.append(
+                        {
+                            "archivo": nombre,
+                            "pagina_archivo": p_i,
+                            "total_paginas_archivo": total_p,
+                            "texto": "\n".join(lineas_limpias[:100]),
                             "imagen_png": None,
                         }
                     )
-                    pct = min(95, 10 + int((idx / total_p) * 85))
-                    if progress_bar is not None:
-                        progress_bar.progress(pct)
-                    if status_placeholder is not None:
-                        status_placeholder.caption(f"Procesando página {idx} de {total_p}... {pct}%")
-        else:
-            texto_raw = contenido_bytes.decode("latin-1", errors="ignore")
-            bloques = texto_raw.split("Page ")
-            total_p = max(len(bloques), 1)
-            for idx, blk in enumerate(bloques, start=1):
-                lineas_limpias = [
-                    ln.strip()
-                    for ln in re.findall(r"[A-Za-zÁÉÍÓÚáéíóúÑñ0-9,.\-$/():\s]{3,}", blk)
-                    if ln.strip()
-                ]
-                paginas.append(
+
+        elif extension in (".xlsx", ".xls"):
+            xls = pd.ExcelFile(io.BytesIO(contenido_bytes))
+            total_h = max(len(xls.sheet_names), 1)
+            for h_i, hoja in enumerate(xls.sheet_names, start=1):
+                df_h = xls.parse(hoja)
+                registros_tabla.extend(sanear_json(df_h.head(250).to_dict(orient="records")))
+                paginas_arch.append(
                     {
-                        "pagina": idx,
-                        "total_paginas": total_p,
-                        "texto": "\n".join(lineas_limpias[:90]),
+                        "archivo": nombre,
+                        "pagina_archivo": h_i,
+                        "total_paginas_archivo": total_h,
+                        "texto": f"Archivo: {nombre} | Hoja: {hoja}\n\n{df_h.head(80).to_string(index=False)}",
                         "imagen_png": None,
                     }
                 )
-                pct = min(95, 10 + int((idx / total_p) * 85))
-                if progress_bar is not None:
-                    progress_bar.progress(pct)
-                if status_placeholder is not None:
-                    status_placeholder.caption(f"Extrayendo bloque {idx} de {total_p}... {pct}%")
 
-    elif extension in (".xlsx", ".xls"):
-        xls = pd.ExcelFile(io.BytesIO(contenido_bytes))
-        total_h = max(len(xls.sheet_names), 1)
-        for idx, hoja in enumerate(xls.sheet_names, start=1):
-            df_h = xls.parse(hoja)
-            registros_tabla.extend(sanear_json(df_h.head(200).to_dict(orient="records")))
-            paginas.append(
+        elif extension == ".docx":
+            txt_docx = _extraer_texto_docx(contenido_bytes)
+            lineas = txt_docx.splitlines()
+            bloques_d = [lineas[i : i + 70] for i in range(0, max(len(lineas), 1), 70)]
+            total_d = max(len(bloques_d), 1)
+            for d_i, b in enumerate(bloques_d, start=1):
+                paginas_arch.append(
+                    {
+                        "archivo": nombre,
+                        "pagina_archivo": d_i,
+                        "total_paginas_archivo": total_d,
+                        "texto": "\n".join(b),
+                        "imagen_png": None,
+                    }
+                )
+
+        elif extension in (".csv", ".txt"):
+            texto = contenido_bytes.decode("utf-8", errors="replace")
+            if extension == ".csv":
+                df_csv = pd.read_csv(io.StringIO(texto))
+                registros_tabla.extend(sanear_json(df_csv.head(250).to_dict(orient="records")))
+            lineas = texto.splitlines()
+            bloques_t = [lineas[i : i + 70] for i in range(0, max(len(lineas), 1), 70)]
+            total_t = max(len(bloques_t), 1)
+            for t_i, b in enumerate(bloques_t, start=1):
+                paginas_arch.append(
+                    {
+                        "archivo": nombre,
+                        "pagina_archivo": t_i,
+                        "total_paginas_archivo": total_t,
+                        "texto": "\n".join(b),
+                        "imagen_png": None,
+                    }
+                )
+
+        else:
+            paginas_arch.append(
                 {
-                    "pagina": idx,
-                    "total_paginas": total_h,
-                    "texto": f"Hoja: {hoja}\n\n{df_h.head(60).to_string(index=False)}",
-                    "imagen_png": None,
+                    "archivo": nombre,
+                    "pagina_archivo": 1,
+                    "total_paginas_archivo": 1,
+                    "texto": f"Archivo '{nombre}' ({len(contenido_bytes):,} bytes) cargado para inspección.",
+                    "imagen_png": contenido_bytes if extension in (".png", ".jpg", ".jpeg") else None,
                 }
             )
-            pct = min(95, 10 + int((idx / total_h) * 85))
-            if progress_bar is not None:
-                progress_bar.progress(pct)
-            if status_placeholder is not None:
-                status_placeholder.caption(f"Cargando hoja '{hoja}' ({idx}/{total_h})... {pct}%")
 
-    elif extension in (".csv", ".txt"):
-        texto = contenido_bytes.decode("utf-8", errors="replace")
-        if extension == ".csv":
-            df_csv = pd.read_csv(io.StringIO(texto))
-            registros_tabla = sanear_json(df_csv.head(200).to_dict(orient="records"))
-        lineas = texto.splitlines()
-        tam_bloque = 60
-        bloques_txt = [lineas[i : i + tam_bloque] for i in range(0, max(len(lineas), 1), tam_bloque)]
-        total_b = max(len(bloques_txt), 1)
-        for idx, b in enumerate(bloques_txt, start=1):
-            paginas.append(
-                {
-                    "pagina": idx,
-                    "total_paginas": total_b,
-                    "texto": "\n".join(b),
-                    "imagen_png": None,
-                }
-            )
-            pct = min(95, 10 + int((idx / total_b) * 85))
-            if progress_bar is not None:
-                progress_bar.progress(pct)
-            if status_placeholder is not None:
-                status_placeholder.caption(f"Cargando segmento {idx} de {total_b}... {pct}%")
+        paginas_totales.extend(paginas_arch)
 
-    else:
-        paginas.append(
-            {
-                "pagina": 1,
-                "total_paginas": 1,
-                "texto": f"Archivo '{nombre}' ({len(contenido_bytes):,} bytes) cargado para revisión.",
-                "imagen_png": contenido_bytes if extension in (".png", ".jpg", ".jpeg") else None,
-            }
-        )
+    for idx_global, p in enumerate(paginas_totales, start=1):
+        p["pagina"] = idx_global
+        p["total_paginas"] = len(paginas_totales)
 
     if progress_bar is not None:
         progress_bar.progress(100)
     if status_placeholder is not None:
-        status_placeholder.caption(f"Carga completada al 100% · {len(paginas)} página(s) disponible(s).")
+        status_placeholder.caption(
+            f"Carga completada al 100% · {len(nombres_archivos)} archivo(s) · {len(paginas_totales)} página(s)."
+        )
 
     texto_completo = "\n\n".join(
-        f"--- PÁGINA {p['pagina']} ---\n{p.get('texto', '')}" for p in paginas
+        f"--- PÁGINA {p['pagina']} [{p.get('archivo', '')} pág. {p.get('pagina_archivo', 1)}] ---\n{p.get('texto', '')}"
+        for p in paginas_totales
     )
 
     return {
-        "archivo_nombre": nombre,
-        "extension": extension,
-        "tamano_bytes": len(contenido_bytes),
-        "sha256_archivo": sha256_doc,
+        "archivo_nombre": " + ".join(nombres_archivos),
+        "archivos_lista": nombres_archivos,
+        "tamano_bytes": tamano_total,
+        "sha256_archivo": hashlib.sha256("|".join(hashes_archivos).encode("utf-8")).hexdigest(),
         "procesado_en": datetime.now().isoformat(timespec="seconds"),
-        "total_paginas": len(paginas),
-        "paginas": paginas,
+        "total_paginas": len(paginas_totales),
+        "paginas": paginas_totales,
         "texto_completo": texto_completo,
         "filas_extraidas": registros_tabla,
     }
 
 
 # ==============================================================================
-# 6. EXTRACCIÓN ANEXO A1 (ESTADO DE SITUACIÓN CONCILIADO 100/100), ANEXO B1
-#    (ESTADO DE RESULTADOS), FLUJO DE EFECTIVO Y ESTADO DE CAPITAL
+# 6. EXTRACCIÓN ANEXO A1 Y ANEXO B1, FLUJO DE EFECTIVO Y ESTADO DE CAPITAL
 # ==============================================================================
 def _df_esf_vacio() -> pd.DataFrame:
     return pd.DataFrame(
@@ -782,28 +993,30 @@ def _df_er_vacio() -> pd.DataFrame:
     )
 
 
+def _df_flujo_vacio() -> pd.DataFrame:
+    return pd.DataFrame(columns=["Actividad", "Concepto", "Monto", "Norma_Referencia"])
+
+
+def _df_capital_vacio() -> pd.DataFrame:
+    return pd.DataFrame(columns=["Codigo", "Componente_Patrimonial", "Saldo_En_Situacion", "Cumplimiento_Legal"])
+
+
 def extraer_anexo_a1_y_b1_desde_documento(datos_extraidos: dict[str, Any]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Extrae cuentas con montos del Anexo A1 / Estado de Situación para construir
-    el Estado de Situación conciliado, y del Anexo B1 / Estado de Resultados para
-    construir el Estado de Resultados (Ganancias o Pérdidas).
-    """
     texto = str((datos_extraidos or {}).get("texto_completo", ""))
     filas_extraidas = (datos_extraidos or {}).get("filas_extraidas") or []
 
     esf_cuentas: list[dict[str, Any]] = []
     er_cuentas: list[dict[str, Any]] = []
 
-    # 1. Si viene de tabla estructurada (Excel/CSV)
     for idx, row in enumerate(filas_extraidas, start=1):
         if not isinstance(row, dict):
             continue
         vals = list(row.values())
         etiqueta = str(vals[0] if len(vals) >= 1 else f"Cuenta_{idx}").strip()
-        monto_raw = vals[-1] if len(vals) >= 2 else 0.0
-        monto = _parsear_monto_es(str(monto_raw))
-        if not etiqueta or monto == 0.0:
+        monto = parsear_monto_bruto(vals[-1] if len(vals) >= 2 else 0.0)
+        if not etiqueta or abs(monto) < 0.01:
             continue
+        monto_int = int(round(monto))
         up = etiqueta.upper()
         if any(k in up for k in ("INGRESO", "VENTA", "COSTO", "GASTO", "UTILIDAD", "PERDIDA", "PÉRDIDA")):
             rubro = "INGRESO" if any(k in up for k in ("INGRESO", "VENTA")) else ("COSTO" if "COSTO" in up else "GASTO")
@@ -813,13 +1026,17 @@ def extraer_anexo_a1_y_b1_desde_documento(datos_extraidos: dict[str, Any]) -> tu
                     "Cuenta": etiqueta,
                     "Rubro": rubro,
                     "Norma_RD": "NIIF 15 / NIC 1 / Ley 11-92",
-                    "Monto_Base": round(monto, 2),
-                    "Ajuste_Auditoria": 0.0,
-                    "Monto_Ajustado": round(monto, 2),
+                    "Monto_Base": monto_int,
+                    "Ajuste_Auditoria": 0,
+                    "Monto_Ajustado": monto_int,
                 }
             )
         else:
-            tipo_el = "PASIVO" if "PASIVO" in up or "PXP" in up or "POR PAGAR" in up else ("PATRIMONIO" if any(k in up for k in ("CAPITAL", "RESERVA", "PATRIMONIO", "RETAINED")) else "ACTIVO")
+            tipo_el = (
+                "PASIVO"
+                if any(k in up for k in ("PASIVO", "PXP", "POR PAGAR", "RET", "SFS", "SVDS", "SRL", "INFOTEP", "ITBIS", "RER", "CXP", "AVANCE"))
+                else ("PATRIMONIO" if any(k in up for k in ("CAPITAL", "RESERVA", "PATRIMONIO", "RETAINED")) else "ACTIVO")
+            )
             esf_cuentas.append(
                 {
                     "Codigo": f"A1-{idx:02d}",
@@ -827,35 +1044,38 @@ def extraer_anexo_a1_y_b1_desde_documento(datos_extraidos: dict[str, Any]) -> tu
                     "Tipo_Elemento": tipo_el,
                     "Seccion": "Anexo A1 / Estado de Situación",
                     "Norma_RD": "NIC 1 / Ley 11-92 / Ley 479-08",
-                    "Monto_Base": round(monto, 2),
-                    "Ajuste_Auditoria": 0.0,
-                    "Monto_Ajustado": round(monto, 2),
+                    "Monto_Base": monto_int,
+                    "Ajuste_Auditoria": 0,
+                    "Monto_Ajustado": monto_int,
                 }
             )
 
-    # 2. Parseo por secciones desde el texto completo del documento (PDF / IR-2 / EEFF)
     if texto.strip():
         seccion_activa = "GENERAL"
         lineas = [ln.strip() for ln in texto.splitlines() if ln.strip()]
-        patron_monto = re.compile(r"^[\(\-]?\$?\s*(?:RD\$|US\$)?\s*\d{1,3}(?:[.,]\d{3})*(?:\.\d{2})\)?$")
+        patron_monto = re.compile(r"^[\(\-]?\$?\s*(?:RD\$|US\$)?\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?\)?$")
         patron_cuenta_codigo = re.compile(r"^(\d{3,8})\s+(.+)$")
 
         for i, ln in enumerate(lineas):
             up = ln.upper()
-            if "ESTADO DE RESULTADO" in up or "ANEXO B1" in up or "B1" == up:
+            if "ESTADO DE RESULTADO" in up or "ANEXO B1" in up or up == "B1":
                 seccion_activa = "ESTADO_RESULTADOS"
                 continue
-            if "ESTADO DE SITUACION" in up or "ESTADO DE SITUACIÓN" in up or "ANEXO A1" in up or "A1" == up:
+            if "ESTADO DE SITUACION" in up or "ESTADO DE SITUACIÓN" in up or "ANEXO A1" in up or up == "A1":
                 seccion_activa = "ESTADO_SITUACION"
                 continue
-            if "ESTADO FLUJO DE EFECTIVO" in up or "RELACION DE CUENTAS POR COBRAR" in up or "DETALLE DE CUENTAS POR COBRAR" in up:
+            if (
+                "ESTADO FLUJO DE EFECTIVO" in up
+                or "ESTADO DE FLUJO DE EFECTIVO" in up
+                or "RELACION DE CUENTAS POR COBRAR" in up
+                or "DETALLE DE CUENTAS POR COBRAR" in up
+            ):
                 seccion_activa = "OTRA_SECCION"
                 continue
 
             if seccion_activa not in ("ESTADO_SITUACION", "ESTADO_RESULTADOS"):
                 continue
 
-            # Ignorar líneas de totales o encabezados de columna
             if any(
                 up.startswith(pref)
                 for pref in (
@@ -888,28 +1108,47 @@ def extraer_anexo_a1_y_b1_desde_documento(datos_extraidos: dict[str, Any]) -> tu
             ):
                 continue
 
-            # Busca si la línea siguiente o final tiene monto
             monto_encontrado: float | None = None
             if i + 1 < len(lineas) and patron_monto.match(lineas[i + 1]):
-                monto_encontrado = _parsear_monto_es(lineas[i + 1])
+                monto_encontrado = parsear_monto_bruto(lineas[i + 1])
             else:
-                m_fin = re.search(r"(.+?)\s+([\(\-]?(?:RD\$|US\$|\$)?\s*\d{1,3}(?:[.,]\d{3})*(?:\.\d{2})\)?)$", ln)
+                m_fin = re.search(
+                    r"(.+?)\s+([\(\-]?(?:RD\$|US\$|\$)?\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?\)?)$",
+                    ln,
+                )
                 if m_fin and not patron_monto.match(ln):
                     ln = m_fin.group(1).strip()
-                    monto_encontrado = _parsear_monto_es(m_fin.group(2))
+                    monto_encontrado = parsear_monto_bruto(m_fin.group(2))
 
-            if monto_encontrado is None or monto_encontrado == 0.0:
+            if monto_encontrado is None or abs(monto_encontrado) < 0.01:
                 continue
 
+            monto_int = int(round(monto_encontrado))
             m_cod = patron_cuenta_codigo.match(ln)
             codigo = m_cod.group(1) if m_cod else ("B1" if seccion_activa == "ESTADO_RESULTADOS" else "A1")
             nombre_cta = m_cod.group(2).strip() if m_cod else ln
 
             if seccion_activa == "ESTADO_SITUACION":
-                if any(k in up for k in ("CAPITAL", "RESERVA", "UTILIDAD", "RETAINED")):
+                if any(k in up for k in ("CAPITAL", "RESERVA", "UTILIDAD", "RETAINED", "PATRIMONIO")):
                     tipo_el = "PATRIMONIO"
                     sec_el = "Patrimonio"
-                elif any(k in up for k in ("PASIVO", "PXP", "POR PAGAR", "RET", "SFS", "SVDS", "SRL", "INFOTEP", "ITBIS COBRADO", "RER 10%", "CXP", "AVANCE")):
+                elif any(
+                    k in up
+                    for k in (
+                        "PASIVO",
+                        "PXP",
+                        "POR PAGAR",
+                        "RET",
+                        "SFS",
+                        "SVDS",
+                        "SRL",
+                        "INFOTEP",
+                        "ITBIS",
+                        "RER",
+                        "CXP",
+                        "AVANCE",
+                    )
+                ):
                     tipo_el = "PASIVO"
                     sec_el = "Pasivo Corriente / No Corriente"
                 elif any(k in up for k in ("MOB", "EQUIPO", "DEP ACUM", "ACTIVO FIJO", "TERRENO", "EDIFICIO")):
@@ -926,9 +1165,9 @@ def extraer_anexo_a1_y_b1_desde_documento(datos_extraidos: dict[str, Any]) -> tu
                         "Tipo_Elemento": tipo_el,
                         "Seccion": sec_el,
                         "Norma_RD": "NIIF / NIC 1 / Ley 11-92 / Ley 479-08",
-                        "Monto_Base": round(monto_encontrado, 2),
-                        "Ajuste_Auditoria": 0.0,
-                        "Monto_Ajustado": round(monto_encontrado, 2),
+                        "Monto_Base": monto_int,
+                        "Ajuste_Auditoria": 0,
+                        "Monto_Ajustado": monto_int,
                     }
                 )
             elif seccion_activa == "ESTADO_RESULTADOS":
@@ -945,66 +1184,82 @@ def extraer_anexo_a1_y_b1_desde_documento(datos_extraidos: dict[str, Any]) -> tu
                         "Cuenta": nombre_cta,
                         "Rubro": rubro,
                         "Norma_RD": "NIIF 15 / NIC 1 / Ley 11-92 Arts. 284-287",
-                        "Monto_Base": round(monto_encontrado, 2),
-                        "Ajuste_Auditoria": 0.0,
-                        "Monto_Ajustado": round(monto_encontrado, 2),
+                        "Monto_Base": monto_int,
+                        "Ajuste_Auditoria": 0,
+                        "Monto_Ajustado": monto_int,
                     }
                 )
 
-    df_esf = pd.DataFrame(esf_cuentas) if esf_cuentas else _df_esf_vacio()
-    df_er = pd.DataFrame(er_cuentas) if er_cuentas else _df_er_vacio()
+    df_esf = filtrar_y_redondear_sin_decimales(
+        pd.DataFrame(esf_cuentas) if esf_cuentas else _df_esf_vacio(),
+        ["Monto_Base", "Ajuste_Auditoria", "Monto_Ajustado"],
+    )
+    df_er = filtrar_y_redondear_sin_decimales(
+        pd.DataFrame(er_cuentas) if er_cuentas else _df_er_vacio(),
+        ["Monto_Base", "Ajuste_Auditoria", "Monto_Ajustado"],
+    )
     return df_esf, df_er
 
 
-def calcular_resumen_situacion_y_conciliacion(df_esf: pd.DataFrame) -> dict[str, float]:
+def normalizar_df_situacion(df_esf: pd.DataFrame) -> pd.DataFrame:
     if not isinstance(df_esf, pd.DataFrame) or df_esf.empty:
-        return {"activos": 0.0, "pasivos": 0.0, "patrimonio": 0.0, "pasivo_patrimonio": 0.0, "diferencia": 0.0}
+        return _df_esf_vacio()
+    c = df_esf.copy()
+    for col in ("Monto_Base", "Ajuste_Auditoria"):
+        if col not in c.columns:
+            c[col] = 0
+        c[col] = pd.to_numeric(c[col], errors="coerce").fillna(0.0)
+    c["Monto_Ajustado"] = (c["Monto_Base"] + c["Ajuste_Auditoria"]).round(0)
+    return filtrar_y_redondear_sin_decimales(c, ["Monto_Base", "Ajuste_Auditoria", "Monto_Ajustado"])
 
-    df_c = df_esf.copy()
-    df_c["Monto_Base"] = pd.to_numeric(df_c["Monto_Base"], errors="coerce").fillna(0.0)
-    df_c["Ajuste_Auditoria"] = pd.to_numeric(df_c["Ajuste_Auditoria"], errors="coerce").fillna(0.0)
-    df_c["Monto_Ajustado"] = df_c["Monto_Base"] + df_c["Ajuste_Auditoria"]
 
-    activos = float(
-        df_c[df_c["Tipo_Elemento"].astype(str).str.upper().str.startswith("ACTIVO")]["Monto_Ajustado"].sum()
-    )
-    pasivos = float(
-        df_c[df_c["Tipo_Elemento"].astype(str).str.upper().str.startswith("PASIVO")]["Monto_Ajustado"].sum()
-    )
-    patrimonio = float(
-        df_c[df_c["Tipo_Elemento"].astype(str).str.upper() == "PATRIMONIO"]["Monto_Ajustado"].sum()
-    )
+def normalizar_df_resultados(df_er: pd.DataFrame) -> pd.DataFrame:
+    if not isinstance(df_er, pd.DataFrame) or df_er.empty:
+        return _df_er_vacio()
+    c = df_er.copy()
+    for col in ("Monto_Base", "Ajuste_Auditoria"):
+        if col not in c.columns:
+            c[col] = 0
+        c[col] = pd.to_numeric(c[col], errors="coerce").fillna(0.0)
+    c["Monto_Ajustado"] = (c["Monto_Base"] + c["Ajuste_Auditoria"]).round(0)
+    return filtrar_y_redondear_sin_decimales(c, ["Monto_Base", "Ajuste_Auditoria", "Monto_Ajustado"])
+
+
+def calcular_resumen_situacion_y_conciliacion(df_esf: pd.DataFrame) -> dict[str, int]:
+    c = normalizar_df_situacion(df_esf)
+    if c.empty:
+        return {"activos": 0, "pasivos": 0, "patrimonio": 0, "pasivo_patrimonio": 0, "diferencia": 0}
+
+    activos = int(round(float(c[c["Tipo_Elemento"].astype(str).str.upper().str.startswith("ACTIVO")]["Monto_Ajustado"].sum())))
+    pasivos = int(round(float(c[c["Tipo_Elemento"].astype(str).str.upper().str.startswith("PASIVO")]["Monto_Ajustado"].sum())))
+    patrimonio = int(round(float(c[c["Tipo_Elemento"].astype(str).str.upper() == "PATRIMONIO"]["Monto_Ajustado"].sum())))
     pas_pat = pasivos + patrimonio
-    diferencia = round(activos - pas_pat, 2)
+    diferencia = activos - pas_pat
     return {
-        "activos": round(activos, 2),
-        "pasivos": round(pasivos, 2),
-        "patrimonio": round(patrimonio, 2),
-        "pasivo_patrimonio": round(pas_pat, 2),
+        "activos": activos,
+        "pasivos": pasivos,
+        "patrimonio": patrimonio,
+        "pasivo_patrimonio": pas_pat,
         "diferencia": diferencia,
     }
 
 
-def calcular_resumen_resultados(df_er: pd.DataFrame) -> dict[str, float]:
-    if not isinstance(df_er, pd.DataFrame) or df_er.empty:
-        return {"ingresos": 0.0, "costos": 0.0, "utilidad_bruta": 0.0, "gastos": 0.0, "resultado_neto": 0.0}
+def calcular_resumen_resultados(df_er: pd.DataFrame) -> dict[str, int]:
+    c = normalizar_df_resultados(df_er)
+    if c.empty:
+        return {"ingresos": 0, "costos": 0, "utilidad_bruta": 0, "gastos": 0, "resultado_neto": 0}
 
-    df_c = df_er.copy()
-    df_c["Monto_Base"] = pd.to_numeric(df_c["Monto_Base"], errors="coerce").fillna(0.0)
-    df_c["Ajuste_Auditoria"] = pd.to_numeric(df_c["Ajuste_Auditoria"], errors="coerce").fillna(0.0)
-    df_c["Monto_Ajustado"] = df_c["Monto_Base"] + df_c["Ajuste_Auditoria"]
-
-    ingresos = float(df_c[df_c["Rubro"].astype(str).str.upper() == "INGRESO"]["Monto_Ajustado"].sum())
-    costos = float(df_c[df_c["Rubro"].astype(str).str.upper() == "COSTO"]["Monto_Ajustado"].sum())
-    gastos = float(df_c[df_c["Rubro"].astype(str).str.upper() == "GASTO"]["Monto_Ajustado"].sum())
+    ingresos = int(round(float(c[c["Rubro"].astype(str).str.upper() == "INGRESO"]["Monto_Ajustado"].sum())))
+    costos = int(round(float(c[c["Rubro"].astype(str).str.upper() == "COSTO"]["Monto_Ajustado"].sum())))
+    gastos = int(round(float(c[c["Rubro"].astype(str).str.upper() == "GASTO"]["Monto_Ajustado"].sum())))
     utilidad_bruta = ingresos - costos
     resultado_neto = utilidad_bruta - gastos
     return {
-        "ingresos": round(ingresos, 2),
-        "costos": round(costos, 2),
-        "utilidad_bruta": round(utilidad_bruta, 2),
-        "gastos": round(gastos, 2),
-        "resultado_neto": round(resultado_neto, 2),
+        "ingresos": ingresos,
+        "costos": costos,
+        "utilidad_bruta": utilidad_bruta,
+        "gastos": gastos,
+        "resultado_neto": resultado_neto,
     }
 
 
@@ -1014,63 +1269,64 @@ def generar_flujo_efectivo_y_estado_capital(
     id_fiscal: str,
     periodo_actual: str,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Toma automáticamente los datos del Estado de Situación Financiera (y del Estado de Resultados)
-    y construye el Estado de Flujo de Efectivo y el Estado de Capital / Patrimonio.
-    """
-    res_esf = calcular_resumen_situacion_y_conciliacion(df_esf)
-    res_er = calcular_resumen_resultados(df_er)
+    esf_c = normalizar_df_situacion(df_esf)
+    er_c = normalizar_df_resultados(df_er)
+    res_esf = calcular_resumen_situacion_y_conciliacion(esf_c)
+    res_er = calcular_resumen_resultados(er_c)
 
-    # Busca período anterior en la BD para calcular variaciones de activo/pasivo si existe
     periodos_bd = listar_periodos_entidad(id_fiscal)
-    var_act_no_efectivo = 0.0
-    var_pasivos = 0.0
+    var_activos = 0
+    var_pasivos = 0
     for p in periodos_bd:
         if p["periodo_fiscal"] != periodo_actual:
             exp_prev = cargar_expediente_periodo(id_fiscal, p["periodo_fiscal"]) or {}
-            esf_prev = pd.DataFrame((exp_prev.get("datos", {}) or {}).get("estado_situacion", []))
+            esf_prev = normalizar_df_situacion(pd.DataFrame((exp_prev.get("datos", {}) or {}).get("estado_situacion", [])))
             if not esf_prev.empty:
                 prev_sum = calcular_resumen_situacion_y_conciliacion(esf_prev)
-                var_act_no_efectivo = round((res_esf["activos"] - prev_sum["activos"]), 2)
-                var_pasivos = round((res_esf["pasivos"] - prev_sum["pasivos"]), 2)
+                var_activos = res_esf["activos"] - prev_sum["activos"]
+                var_pasivos = res_esf["pasivos"] - prev_sum["pasivos"]
             break
 
-    flujo_operacion = round(res_er["resultado_neto"] + var_pasivos - var_act_no_efectivo, 2)
-    flujo_filas = [
-        {"Actividad": "Operación", "Concepto": "Resultado Neto del Período (Base Estado de Resultados)", "Monto": res_er["resultado_neto"], "Norma_Referencia": "NIC 7 / NIIF PYMES Sec. 7"},
-        {"Actividad": "Operación", "Concepto": "Variación Neta en Activos Operativos (vs. Período Previo)", "Monto": round(-var_act_no_efectivo, 2), "Norma_Referencia": "NIC 7 Párrafo 20"},
-        {"Actividad": "Operación", "Concepto": "Variación Neta en Pasivos / Obligaciones (vs. Período Previo)", "Monto": var_pasivos, "Norma_Referencia": "NIC 7 / Ley 11-92"},
-        {"Actividad": "Operación", "Concepto": "Efectivo Neto Generado / (Usado) en Actividades de Operación", "Monto": flujo_operacion, "Norma_Referencia": "Total Operación"},
-        {"Actividad": "Inversión", "Concepto": "Flujo Neto de Actividades de Inversión (Propiedad, Planta y Equipo)", "Monto": 0.0, "Norma_Referencia": "NIC 16 / NIC 7"},
-        {"Actividad": "Financiación", "Concepto": "Flujo Neto de Actividades de Financiación (Aportes / Préstamos / Dividendos)", "Monto": 0.0, "Norma_Referencia": "Ley 479-08 / NIC 7"},
-        {"Actividad": "Resumen", "Concepto": "Saldo de Activos Totales al Cierre (Base Situación Financiera)", "Monto": res_esf["activos"], "Norma_Referencia": "Estado de Situación"},
+    flujo_operacion = res_er["resultado_neto"] + var_pasivos - var_activos
+    flujo_raw = [
+        {"Actividad": "Operación", "Concepto": "Resultado Neto del Período (Estado de Resultados)", "Monto": res_er["resultado_neto"], "Norma_Referencia": "NIC 7 / NIIF PYMES Sec. 7"},
+        {"Actividad": "Operación", "Concepto": "Variación Neta en Activos (vs. Período Previo en BD)", "Monto": -var_activos, "Norma_Referencia": "NIC 7 Párrafo 20"},
+        {"Actividad": "Operación", "Concepto": "Variación Neta en Pasivos / Obligaciones (vs. Período Previo en BD)", "Monto": var_pasivos, "Norma_Referencia": "NIC 7 / Ley 11-92"},
+        {"Actividad": "Operación", "Concepto": "Efectivo Neto Generado / (Usado) en Actividades de Operación", "Monto": flujo_operacion, "Norma_Referencia": "Subtotal Operación"},
+        {"Actividad": "Inversión", "Concepto": "Flujo Neto de Actividades de Inversión (Propiedad, Planta y Equipo)", "Monto": 0, "Norma_Referencia": "NIC 16 / NIC 7"},
+        {"Actividad": "Financiación", "Concepto": "Flujo Neto de Actividades de Financiación (Capital / Préstamos)", "Monto": 0, "Norma_Referencia": "Ley 479-08 / NIC 7"},
+        {"Actividad": "Resumen", "Concepto": "Total Activos al Cierre (Estado de Situación)", "Monto": res_esf["activos"], "Norma_Referencia": "Estado de Situación"},
     ]
+    df_fe = filtrar_y_redondear_sin_decimales(pd.DataFrame(flujo_raw), ["Monto"])
 
-    # Estado de Capital / Patrimonio desglosado desde cuentas patrimoniales del Estado de Situación
-    capital_filas: list[dict[str, Any]] = []
-    if isinstance(df_esf, pd.DataFrame) and not df_esf.empty:
-        df_pat = df_esf[df_esf["Tipo_Elemento"].astype(str).str.upper() == "PATRIMONIO"]
+    capital_raw: list[dict[str, Any]] = []
+    if not esf_c.empty:
+        df_pat = esf_c[esf_c["Tipo_Elemento"].astype(str).str.upper() == "PATRIMONIO"]
         for _, r in df_pat.iterrows():
-            m_aj = round(float(r.get("Monto_Base") or 0.0) + float(r.get("Ajuste_Auditoria") or 0.0), 2)
-            capital_filas.append(
-                {
-                    "Codigo": r.get("Codigo", "300"),
-                    "Componente_Patrimonial": r.get("Cuenta", "Cuenta Patrimonial"),
-                    "Saldo_En_Situacion": m_aj,
-                    "Cumplimiento_Legal": "NIC 1 / Ley 479-08 (Reserva Legal y Capital)",
-                }
-            )
-    if not capital_filas:
-        capital_filas.append(
+            saldo = int(round(parsear_monto_bruto(r.get("Monto_Ajustado", 0))))
+            if abs(saldo) >= 0.01:
+                capital_raw.append(
+                    {
+                        "Codigo": str(r.get("Codigo", "300")),
+                        "Componente_Patrimonial": str(r.get("Cuenta", "Cuenta Patrimonial")),
+                        "Saldo_En_Situacion": saldo,
+                        "Cumplimiento_Legal": "NIC 1 / Ley 479-08 (Capital y Reserva Legal)",
+                    }
+                )
+    if not capital_raw and abs(res_esf["patrimonio"]) >= 0.01:
+        capital_raw.append(
             {
                 "Codigo": "300",
-                "Componente_Patrimonial": "Patrimonio Neto Consolidado (Estado de Situación)",
+                "Componente_Patrimonial": "Patrimonio Neto Consolidado",
                 "Saldo_En_Situacion": res_esf["patrimonio"],
                 "Cumplimiento_Legal": "NIC 1 / Ley 479-08",
             }
         )
-
-    return pd.DataFrame(flujo_filas), pd.DataFrame(capital_filas)
+    df_ec = filtrar_y_redondear_sin_decimales(
+        pd.DataFrame(capital_raw) if capital_raw else _df_capital_vacio(),
+        ["Saldo_En_Situacion"],
+    )
+    return df_fe, df_ec
 
 
 def construir_estado_comparativo_multi_periodo(
@@ -1078,7 +1334,6 @@ def construir_estado_comparativo_multi_periodo(
     periodos_seleccionados: list[str],
     tipo_estado: str = "SITUACION",
 ) -> pd.DataFrame:
-    """Construye tabla comparativa entre múltiples períodos/años guardados en el banco."""
     limpio = normalizar_id_fiscal(id_fiscal)
     if not limpio or not periodos_seleccionados:
         return pd.DataFrame()
@@ -1091,10 +1346,12 @@ def construir_estado_comparativo_multi_periodo(
         filas = (exp.get("datos", {}) or {}).get(clave_lista, []) or []
         for f in filas:
             cta = str(f.get("Cuenta") or f.get("Codigo") or "Cuenta").strip()
-            monto = round(float(f.get("Monto_Base") or 0.0) + float(f.get("Ajuste_Auditoria") or 0.0), 2)
+            monto = parsear_monto_bruto(f.get("Monto_Ajustado") if f.get("Monto_Ajustado") is not None else f.get("Monto_Base", 0))
+            if abs(monto) < 0.01:
+                continue
             if cta not in acumulado_por_cuenta:
                 acumulado_por_cuenta[cta] = {"Codigo": f.get("Codigo", ""), "Cuenta": cta}
-            acumulado_por_cuenta[cta][per] = round(acumulado_por_cuenta[cta].get(per, 0.0) + monto, 2)
+            acumulado_por_cuenta[cta][per] = int(round(acumulado_por_cuenta[cta].get(per, 0) + monto))
 
     df_comp = pd.DataFrame(list(acumulado_por_cuenta.values()))
     if df_comp.empty:
@@ -1102,20 +1359,412 @@ def construir_estado_comparativo_multi_periodo(
 
     for per in periodos_seleccionados:
         if per not in df_comp.columns:
-            df_comp[per] = 0.0
-        df_comp[per] = pd.to_numeric(df_comp[per], errors="coerce").fillna(0.0)
+            df_comp[per] = 0
+        df_comp[per] = pd.to_numeric(df_comp[per], errors="coerce").fillna(0.0).round(0).astype(int)
 
     if len(periodos_seleccionados) >= 2:
         p_reciente = periodos_seleccionados[0]
         p_anterior = periodos_seleccionados[1]
-        df_comp["Variacion_Absoluta"] = (df_comp[p_reciente] - df_comp[p_anterior]).round(2)
+        df_comp["Variacion_Absoluta"] = (df_comp[p_reciente] - df_comp[p_anterior]).astype(int)
         df_comp["Variacion_Pct"] = df_comp.apply(
-            lambda r: round(((r[p_reciente] - r[p_anterior]) / abs(r[p_anterior])) * 100, 2)
+            lambda r: round(((r[p_reciente] - r[p_anterior]) / abs(r[p_anterior])) * 100, 1)
             if r[p_anterior] != 0
-            else None,
+            else 0.0,
             axis=1,
         )
-    return df_comp
+
+    mask_nonzero = df_comp[periodos_seleccionados].abs().sum(axis=1) >= 0.01
+    return df_comp[mask_nonzero].reset_index(drop=True)
+
+
+def conciliar_estados_y_ir2(
+    df_esf: pd.DataFrame,
+    df_er: pd.DataFrame,
+    df_flujo: pd.DataFrame,
+    df_capital: pd.DataFrame,
+    df_ir2: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    """Verifica el cuadre y consistencia entre Situación, Resultados, Flujo, Capital e IR-2."""
+    res_esf = calcular_resumen_situacion_y_conciliacion(df_esf)
+    res_er = calcular_resumen_resultados(df_er)
+
+    pat_estado_cap = 0
+    if isinstance(df_capital, pd.DataFrame) and not df_capital.empty and "Saldo_En_Situacion" in df_capital.columns:
+        pat_estado_cap = int(round(float(pd.to_numeric(df_capital["Saldo_En_Situacion"], errors="coerce").fillna(0.0).sum())))
+
+    flujo_op = 0
+    if isinstance(df_flujo, pd.DataFrame) and not df_flujo.empty and "Concepto" in df_flujo.columns and "Monto" in df_flujo.columns:
+        m_op = df_flujo["Concepto"].astype(str).str.contains("Operación", case=False, na=False)
+        if m_op.any():
+            flujo_op = int(round(float(pd.to_numeric(df_flujo.loc[m_op, "Monto"], errors="coerce").fillna(0.0).iloc[-1])))
+
+    dif_patrimonio = res_esf["patrimonio"] - pat_estado_cap
+    dif_ir2_neto = None
+    if isinstance(df_ir2, pd.DataFrame) and not df_ir2.empty and "Casilla_Concepto" in df_ir2.columns and "Valor" in df_ir2.columns:
+        m_neto = df_ir2["Casilla_Concepto"].astype(str).str.contains("Resultado Contable Neto", case=False, na=False)
+        if m_neto.any():
+            val_ir2_neto = int(round(float(pd.to_numeric(df_ir2.loc[m_neto, "Valor"], errors="coerce").fillna(0.0).iloc[0])))
+            dif_ir2_neto = res_er["resultado_neto"] - val_ir2_neto
+
+    filas_conciliacion = [
+        {
+            "Control": "Ecuación Contable Básica (Anexo A1)",
+            "Base_A": res_esf["activos"],
+            "Base_B": res_esf["pasivo_patrimonio"],
+            "Diferencia": res_esf["diferencia"],
+            "Estado": "CUADRADO (100/100)" if res_esf["diferencia"] == 0 else "DESCUADRADO — REVISAR",
+        },
+        {
+            "Control": "Patrimonio Situación vs. Estado de Capital",
+            "Base_A": res_esf["patrimonio"],
+            "Base_B": pat_estado_cap,
+            "Diferencia": dif_patrimonio,
+            "Estado": "CONCILIADO" if dif_patrimonio == 0 else "AJUSTAR CAPITAL",
+        },
+        {
+            "Control": "Resultado Neto (Anexo B1) vs. Flujo Operación Base",
+            "Base_A": res_er["resultado_neto"],
+            "Base_B": flujo_op,
+            "Diferencia": res_er["resultado_neto"] - flujo_op,
+            "Estado": "CONCILIADO" if res_er["resultado_neto"] == flujo_op else "VER VARIACIONES",
+        },
+    ]
+    if dif_ir2_neto is not None:
+        filas_conciliacion.append(
+            {
+                "Control": "Resultado Contable Neto vs. Casilla IR-2",
+                "Base_A": res_er["resultado_neto"],
+                "Base_B": res_er["resultado_neto"] - dif_ir2_neto,
+                "Diferencia": dif_ir2_neto,
+                "Estado": "CONCILIADO" if dif_ir2_neto == 0 else "SINCRONIZAR IR-2",
+            }
+        )
+
+    todo_cuadrado = all(f["Diferencia"] == 0 for f in filas_conciliacion if f["Control"] != "Resultado Neto (Anexo B1) vs. Flujo Operación Base")
+    return {
+        "todo_cuadrado": todo_cuadrado,
+        "res_esf": res_esf,
+        "res_er": res_er,
+        "filas": filas_conciliacion,
+    }
+
+
+# ==============================================================================
+# 7. MÓDULO DE CREACIÓN DEL IR-2 (PLANTILLAS EDITABLES + LLENADO AUTOMÁTICO)
+# ==============================================================================
+PLANTILLAS_IR2_PREDEFINIDAS: dict[str, dict[str, Any]] = {
+    "IR-2 Estándar Sociedades RD (Ley 11-92 / DGII)": {
+        "tasa_isr_sociedades": 0.27,
+        "tasa_impuesto_activos": 0.01,
+    },
+    "IR-2 Sector Industrial / Manufactura (Anexo A1 y B1)": {
+        "tasa_isr_sociedades": 0.27,
+        "tasa_impuesto_activos": 0.01,
+    },
+}
+
+
+def construir_plantilla_ir2_desde_documento_y_eeff(
+    nombre_plantilla: str,
+    datos_extraidos: dict[str, Any],
+    df_esf: pd.DataFrame,
+    df_er: pd.DataFrame,
+) -> dict[str, Any]:
+    esf_c = normalizar_df_situacion(df_esf)
+    er_c = normalizar_df_resultados(df_er)
+    res_esf = calcular_resumen_situacion_y_conciliacion(esf_c)
+    res_er = calcular_resumen_resultados(er_c)
+
+    efectivo = (
+        int(round(float(esf_c[esf_c["Cuenta"].astype(str).str.upper().str.contains("CTA|BANCO|CAJA|EFECTIVO", regex=True)]["Monto_Ajustado"].sum())))
+        if not esf_c.empty
+        else 0
+    )
+    cxc = (
+        int(round(float(esf_c[esf_c["Cuenta"].astype(str).str.upper().str.contains("COBRAR|CXC", regex=True)]["Monto_Ajustado"].sum())))
+        if not esf_c.empty
+        else 0
+    )
+    act_fijos = (
+        int(round(float(esf_c[esf_c["Tipo_Elemento"].astype(str).str.upper() == "ACTIVO_NO_CORRIENTE"]["Monto_Ajustado"].sum())))
+        if not esf_c.empty
+        else 0
+    )
+    anticipos = (
+        int(round(float(esf_c[esf_c["Cuenta"].astype(str).str.upper().str.contains("ANTICIPO|SALDO A FAVOR|RET\\.", regex=True)]["Monto_Ajustado"].sum())))
+        if not esf_c.empty
+        else 0
+    )
+
+    gastos_no_ded = 0
+    if not er_c.empty:
+        mask_nd = er_c["Cuenta"].astype(str).str.upper().str.contains("RECARGO|MORA|ISR|MULTA", regex=True)
+        gastos_no_ded = int(round(float(er_c[mask_nd & (er_c["Rubro"].astype(str).str.upper() == "GASTO")]["Monto_Ajustado"].sum())))
+
+    utilidad_contable = res_er["resultado_neto"]
+    renta_imponible = max(0, utilidad_contable + gastos_no_ded)
+    isr_27 = int(round(renta_imponible * 0.27))
+    imp_activos = int(round(res_esf["activos"] * 0.01))
+    saldo_neto_isr = isr_27 - anticipos
+
+    texto_doc = str((datos_extraidos or {}).get("texto_completo", ""))
+    campos_detectados_doc = [
+        ln.strip()
+        for ln in texto_doc.splitlines()
+        if any(k in ln.upper() for k in ("RNC", "PERIODO", "PERIOD", "ANEXO", "SITUACION", "RESULTADO", "ISR", "ITBIS"))
+    ][:25]
+
+    return {
+        "nombre_plantilla": nombre_plantilla,
+        "generado_en": datetime.now().isoformat(timespec="seconds"),
+        "campos_detectados_paso1": campos_detectados_doc,
+        "casillas_ir2": [
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Efectivo y Equivalentes", "Valor": efectivo, "Fuente": "Anexo A1"},
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Cuentas por Cobrar", "Valor": cxc, "Fuente": "Anexo A1"},
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Activos Fijos Netos", "Valor": act_fijos, "Fuente": "Anexo A1"},
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Total Activos", "Valor": res_esf["activos"], "Fuente": "Anexo A1"},
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Total Pasivos", "Valor": res_esf["pasivos"], "Fuente": "Anexo A1"},
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Total Patrimonio", "Valor": res_esf["patrimonio"], "Fuente": "Anexo A1"},
+            {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Ingresos Brutos / Operacionales", "Valor": res_er["ingresos"], "Fuente": "Anexo B1"},
+            {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Costos de Ventas / Servicios", "Valor": res_er["costos"], "Fuente": "Anexo B1"},
+            {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Utilidad Bruta", "Valor": res_er["utilidad_bruta"], "Fuente": "Anexo B1"},
+            {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Gastos Operacionales", "Valor": res_er["gastos"], "Fuente": "Anexo B1"},
+            {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Resultado Contable Neto", "Valor": utilidad_contable, "Fuente": "Anexo B1"},
+            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Ajustes Fiscales / Gastos No Deducibles", "Valor": gastos_no_ded, "Fuente": "Ley 11-92"},
+            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Renta Neta Imponible Estimada", "Valor": renta_imponible, "Fuente": "Cálculo IR-2"},
+            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "ISR 27% Sociedades", "Valor": isr_27, "Fuente": "Art. 297 Ley 11-92"},
+            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Impuesto 1% Activos (Referencia)", "Valor": imp_activos, "Fuente": "Art. 401 Ley 11-92"},
+            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Anticipos y Créditos Acreditables", "Valor": anticipos, "Fuente": "Anexo A1 / DGII"},
+            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Impuesto a Pagar (+) / Saldo a Favor (-)", "Valor": saldo_neto_isr, "Fuente": "Liquidación IR-2"},
+        ],
+    }
+
+
+# ==============================================================================
+# 8. REPORTERÍA OFICIAL ICPARD / NIA (4 MODELOS) + EXPORTACIÓN DOCX, XLSX Y TXT
+# ==============================================================================
+def construir_informe_auditoria_icpard(
+    tipo_modelo: str,
+    razon_social: str,
+    rnc: str,
+    periodo: str,
+    cpa_nombre: str,
+    cpa_exequatur: str,
+    cpa_icpard: str,
+    notas: str,
+    firma_auditoria: str = "Baldera Santos y Asociados, SRL",
+    direccion_auditoria: str = "Brisas del Este, Santo Domingo Este, República Dominicana · licpedrobaldera@gmail.com",
+    marco_cumplimiento_rd: str = "el Código Tributario de la República Dominicana (Ley 11-92), la Ley General de las Sociedades Comerciales y Empresas Individuales de Responsabilidad Limitada (Ley 479-08) y las normativas aplicables del ICPARD",
+    marco_imagen_fiel: str = "las Normas Internacionales de Información Financiera para Pequeñas y Medianas Entidades (NIIF para PYMES) / Normas Internacionales de Información Financiera (NIIF) aplicables en la República Dominicana",
+    modalidad_otra_info: str = "Recibida previo a la emisión del informe",
+    detalle_otra_info: str = "el informe de gestión y demás anexos complementarios del período auditado",
+    asuntos_clave_texto: str = "Descripción del asunto: Evaluaciones de ingresos, cuentas por cobrar/pagar y cierre fiscal al período auditado.\nExplicación de importancia: Materialidad y relevancia en la presentación razonable de los estados financieros.\nTratamiento en auditoría: Pruebas sustantivas, confirmación/revisión documental y conciliación de saldos.",
+) -> str:
+    ent = (razon_social or "ENTIDAD AUDITADA").strip()
+    per = (periodo or "período auditado").strip()
+    aud = (cpa_nombre or "Lic. Pedro Aníbal Baldera Rondón").strip()
+    exq = (cpa_exequatur or "260-02").strip()
+    icp = (cpa_icpard or "9545").strip()
+    firma = (firma_auditoria or aud).strip()
+    dir_txt = (direccion_auditoria or "Santo Domingo, República Dominicana").strip()
+    fecha_hoy = datetime.now().strftime("%Y-%m-%d")
+    id_ref = f"RNC/Cédula: {rnc}" if rnc else "RNC/Cédula: No especificado"
+
+    responsabilidades_comunes = (
+        "Responsabilidades del auditor en relación con la auditoría de los estados financieros\n"
+        "Nuestros objetivos son obtener una seguridad razonable de que los estados financieros en su conjunto están libres de errores materiales, debido a fraude o error, y emitir un informe de auditoría que contiene nuestra opinión. Una seguridad razonable es un alto grado de seguridad, pero no garantiza que una auditoría realizada de acuerdo con las Normas Internacionales de Auditoría siempre detecte un error material cuando existe. Los errores pueden deberse a fraude o error y se consideran materiales si, individualmente o de forma agregada, podría esperarse razonablemente que influyan en las decisiones económicas que los usuarios toman basándose en los estados financieros.\n"
+        "Como parte de una auditoría de acuerdo con las Normas Internacionales de Auditoría, aplicamos nuestro juicio profesional y mantenemos una actitud de escepticismo profesional durante toda la auditoría. También:\n"
+        "• Identificamos y evaluamos los riesgos de errores materiales en los estados financieros, debido a fraude o error, diseñamos y realizamos procedimientos de auditoría para responder a esos riesgos y obtenemos evidencia de auditoría suficiente y adecuada para proporcionar una base para nuestra opinión. El riesgo de no detectar un error material resultante de un fraude es más elevado que en el caso que resulte de un error, ya que el fraude puede implicar colusión, falsificación, omisiones deliberadas, manifestaciones intencionalmente erróneas o anulación del control interno.\n"
+        "• Obtenemos un entendimiento del control interno relevante para la auditoría con el fin de diseñar procedimientos de auditoría que sean apropiados en las circunstancias, pero no con el propósito de expresar una opinión sobre la efectividad del control interno de la Entidad.\n"
+        "• Evaluamos lo adecuado de las políticas contables utilizadas y la razonabilidad de las estimaciones contables y revelaciones relacionadas efectuadas por la administración.\n"
+        "• Concluimos sobre el uso adecuado por la administración del principio contable de negocio en marcha y, en base a la evidencia de auditoría obtenida, concluimos sobre si existe o no una incertidumbre material relacionada con hechos o condiciones que puedan generar una duda significativa sobre la capacidad de la entidad para continuar como negocio en marcha. Si llegamos a la conclusión de que existe una incertidumbre material, se requiere que llamemos la atención en nuestro informe de auditoría sobre las correspondientes revelaciones en los estados financieros o, si tales revelaciones no son adecuadas, que expresemos una opinión modificada. Nuestras conclusiones se basan en la evidencia de auditoría obtenida hasta la fecha de nuestro informe de auditoría. Sin embargo, hechos o condiciones futuros pueden ser causa de que la Entidad no pueda continuar como un negocio en marcha.\n"
+        "• Nos comunicamos con los responsables del gobierno corporativo de la Entidad en relación con, entre otros asuntos, el alcance y la oportunidad de la auditoría planificados y los hallazgos de auditoría significativos, así como cualquier deficiencia significativa en el control interno que identificamos durante nuestra auditoría."
+    )
+
+    if "Cumplimiento" in tipo_modelo:
+        return (
+            f"INFORME DE LOS AUDITORES INDEPENDIENTES\n"
+            f"[Entidades No Cotizadas de Conformidad con un Marco de Cumplimiento con Fines Generales · Opinión Limpia / Sin Salvedades]\n"
+            f"A los Accionistas y/o Consejo de Administración o denominación similar de “{ent}” ({id_ref})\n\n"
+            f"Opinión\n"
+            f"Hemos auditado los estados financieros de “{ent}” (Entidad), que comprenden el balance general / estado de situación financiera al {per}, y los estados de resultados, cambios en el patrimonio neto y flujos de efectivo correspondientes al período/año terminado en esa fecha, así como las notas explicativas a los estados financieros que incluyen un resumen de las políticas contables significativas.\n"
+            f"En nuestra opinión, los estados financieros adjuntos presentan razonablemente, en todos los aspectos materiales, la situación financiera de “{ent}” al {per}, su desempeño financiero y sus flujos de efectivo por el período/año terminado en dicha fecha, de acuerdo con {marco_cumplimiento_rd}.\n\n"
+            f"Fundamento de la opinión\n"
+            f"Hemos llevado a cabo nuestra auditoría de acuerdo con las Normas Internacionales de Auditoría. Nuestras responsabilidades bajo estas normas se describen más adelante en la sección “Responsabilidades del auditor en relación con la auditoría de los estados financieros” de nuestro informe. Somos independientes de la entidad de conformidad con el Código de Ética Profesional del Contador Público emitido por el Instituto de Contadores Públicos Autorizados de la República Dominicana (ICPARD) aplicables a nuestra auditoría de los estados financieros y hemos cumplido con las demás responsabilidades éticas de conformidad con esos requerimientos. Consideramos que la evidencia de auditoría que hemos obtenido es suficiente y adecuada para proporcionar una base para nuestra opinión.\n\n"
+            f"Responsabilidades de la administración y de los responsables de gobierno corporativo en relación con los estados financieros\n"
+            f"La administración de la Entidad es responsable de la preparación y presentación razonable de los estados financieros de acuerdo con {marco_cumplimiento_rd}, y del control interno que la administración considere necesario para permitir la preparación de estados financieros libres de errores materiales debido a fraude o error.\n"
+            f"En la preparación de los estados financieros, la administración es responsable de evaluar la capacidad de la entidad para continuar como un negocio en marcha revelando, según corresponda, los asuntos relacionados con negocio en marcha y utilizando la base contable de negocio en marcha, salvo que la administración tenga la intención de liquidar la entidad o cesar sus operaciones, o bien no exista otra alternativa más realista que hacerlo.\n"
+            f"Los responsables del gobierno corporativo de la entidad son responsables de supervisar el proceso de presentación de los informes financieros de la Entidad.\n\n"
+            f"{responsabilidades_comunes}\n\n"
+            f"NOTAS Y OBSERVACIONES DEL EXPEDIENTE\n{notas or 'Sin observaciones adicionales registradas.'}\n\n"
+            f"({firma}) | Auditor Encargado: {aud} (Exequátur: {exq} · ICPARD: {icp})\n"
+            f"Fecha: {fecha_hoy}\n"
+            f"Dirección: {dir_txt}"
+        )
+
+    if "Privadas No Cotizadas" in tipo_modelo:
+        return (
+            f"INFORME DE LOS AUDITORES INDEPENDIENTES\n"
+            f"[Entidades No Cotizadas de Conformidad con un Marco de Imagen Fiel · Privadas S.A., S.A.S., S.R.L., E.I.R.L. · Opinión Limpia]\n"
+            f"A los Accionistas y/o Consejo de Administración o denominación similar de “{ent}” ({id_ref})\n\n"
+            f"Opinión\n"
+            f"Hemos auditado los estados financieros de “{ent}” (Entidad), que comprenden el balance general / estado de situación financiera al {per}, y los estados de resultados, cambios en el patrimonio neto y flujos de efectivo correspondientes al período/año terminado en esa fecha, así como las notas explicativas a los estados financieros que incluyen un resumen de las políticas contables significativas.\n"
+            f"En nuestra opinión, los estados financieros adjuntos presentan razonablemente, en todos los aspectos materiales, la situación financiera de “{ent}” al {per}, su desempeño financiero y sus flujos de efectivo por el período/año terminado en dicha fecha, de acuerdo con {marco_imagen_fiel}.\n\n"
+            f"Fundamento de la opinión\n"
+            f"Hemos llevado a cabo nuestra auditoría de acuerdo con las Normas Internacionales de Auditoría. Nuestras responsabilidades bajo estas normas se describen más adelante en la sección “Responsabilidades del auditor en relación con la auditoría de los estados financieros” de nuestro informe. Somos independientes de la Entidad de acuerdo con el Código de Ética para Profesionales de la Contabilidad del Consejo de Normas Internacionales de Ética para Contadores (Código de Ética del IESBA) y los requerimientos de ética que son aplicables a nuestra auditoría de los estados financieros en la República Dominicana emitidos por el Instituto de Contadores Públicos Autorizados de la República Dominicana (ICPARD). Hemos cumplido con las demás responsabilidades éticas de conformidad con el Código de Ética del ICPARD y los requerimientos de ética del IESBA. Consideramos que la evidencia de auditoría que hemos obtenido es suficiente y adecuada para proporcionar una base para nuestra opinión.\n\n"
+            f"Responsabilidades de la administración y de los responsables de gobierno corporativo en relación con los estados financieros\n"
+            f"La administración de la Entidad es responsable de la preparación y presentación razonable de los estados financieros de conformidad con {marco_imagen_fiel}, y del control interno que la administración considere necesario para permitir la preparación de estados financieros libres de errores materiales debido a fraude o error.\n"
+            f"En la preparación de los estados financieros, la administración es responsable de evaluar la capacidad de la entidad para continuar como un negocio en marcha revelando, según corresponda, los asuntos relacionados con negocio en marcha y utilizando la base contable de negocio en marcha, salvo que la administración tenga la intención de liquidar la entidad o cesar sus operaciones, o bien no exista otra alternativa realista.\n"
+            f"Los responsables del gobierno corporativo de la entidad son responsables de supervisar el proceso de presentación de los informes financieros de la Entidad.\n\n"
+            f"{responsabilidades_comunes}\n\n"
+            f"NOTAS Y OBSERVACIONES DEL EXPEDIENTE\n{notas or 'Sin observaciones adicionales registradas.'}\n\n"
+            f"({firma}) | Auditor Encargado: {aud} (Exequátur: {exq} · ICPARD: {icp})\n"
+            f"Fecha: {fecha_hoy}\n"
+            f"Dirección: {dir_txt}"
+        )
+
+    if "Consolidados" in tipo_modelo:
+        return (
+            f"INFORME DE LOS AUDITORES INDEPENDIENTES\n"
+            f"[Estados Financieros Consolidados de Entidades Cotizadas / Listadas / Sociedades S.A. · Opinión Limpia]\n"
+            f"A los Accionistas y/o Consejo de Administración o denominación similar de “{ent}” ({id_ref})\n\n"
+            f"Opinión\n"
+            f"Hemos auditado los estados financieros consolidados de “{ent}” (Entidad) y sus dependientes (el Grupo), que comprenden el balance general consolidado al {per}, y los estados de resultados global consolidado, cambios en el patrimonio neto consolidado y flujos de efectivo consolidados correspondientes al período/año terminado en esa fecha, así como las notas explicativas a los estados financieros que incluyen un resumen de las políticas contables significativas.\n"
+            f"En nuestra opinión, los estados financieros consolidados adjuntos presentan razonablemente, en todos los aspectos materiales, la situación financiera consolidada de “{ent}” y sus dependientes (el grupo) al {per}, su desempeño financiero consolidado y sus flujos de efectivo consolidados por el período/año terminado en dicha fecha, de acuerdo con las Normas Internacionales de Información Financiera.\n\n"
+            f"Fundamento de la opinión\n"
+            f"Hemos llevado a cabo nuestra auditoría de acuerdo con las Normas Internacionales de Auditoría modificadas por el Instituto de Contadores Públicos Autorizados de la República Dominicana (ICPARD). Nuestras responsabilidades bajo estas normas se describen más adelante en la sección “Responsabilidades del auditor en relación con la auditoría de los estados financieros Consolidados” de nuestro informe. Somos independientes del grupo de acuerdo con el Código de Ética para Profesionales de la Contabilidad del Consejo de Normas Internacionales de Ética para Contadores (Código de Ética del IESBA) junto con los requerimientos de ética que son aplicables a nuestra auditoría de los estados financieros en la República Dominicana emitidos por el ICPARD. Hemos cumplido con las demás responsabilidades éticas de conformidad con esos requerimientos y el Código de Ética del IESBA. Consideramos que la evidencia de auditoría que hemos obtenido es suficiente y adecuada para proporcionar una base para nuestra opinión.\n\n"
+            f"Asuntos Clave de la Auditoría\n"
+            f"(En los casos de entidades de intermediación financiera, véase Circular SIB 002-17)\n"
+            f"Los asuntos clave de auditoría son aquellos asuntos que, a nuestro juicio profesional, fueron de mayor importancia en nuestra auditoría de los estados financieros consolidados del período actual. Estos asuntos han sido tratados en el contexto de la auditoría de los estados financieros en su conjunto, y en la formación de nuestra opinión de auditoría sobre estos, y no expresamos una opinión por separado sobre esos asuntos.\n"
+            f"{asuntos_clave_texto}\n\n"
+            f"Otra Información\n"
+            f"Ver Anexo no. 1 relacionado a la Resolución 23-02-2017 Acta no. 12-2016-2018 “Aplicación de la NIA 720 (Revisada) Responsabilidades del Auditor con respecto a la Otra Información” del ICPARD.\n"
+            f"La gerencia es responsable por la otra información. La otra información comprende {detalle_otra_info} (pero no incluye los estados financieros consolidados ni nuestro correspondiente informe de auditoría sobre los mismos).\n"
+            f"Nuestra opinión sobre los estados financieros consolidados no abarca la otra información y no expresamos ninguna forma de conclusión que proporcione un grado de seguridad al respecto. En relación con nuestra auditoría, nuestra responsabilidad es leer la otra información identificada y considerar si es materialmente inconsistente con los estados financieros consolidados o nuestros conocimientos obtenidos en la auditoría ({modalidad_otra_info}).\n\n"
+            f"Responsabilidades de la administración y de los responsables de gobierno corporativo en relación con los estados financieros Consolidados\n"
+            f"La administración del grupo es responsable de la preparación y presentación razonable de los estados financieros consolidados de conformidad con las Normas Internacionales de Información Financiera, y del control interno que la administración considere necesario para permitir la preparación de estados financieros libres de errores materiales debido a fraude o error.\n"
+            f"En la preparación de los estados financieros consolidados, la administración es responsable de evaluar la capacidad del grupo para continuar como un negocio en marcha revelando, según corresponda, los asuntos relacionados con negocio en marcha y utilizando la base contable de negocio en marcha, salvo que la administración tenga la intención de liquidar el grupo o cesar sus operaciones, o bien no exista otra alternativa realista.\n"
+            f"Los responsables del gobierno corporativo de la entidad son responsables de supervisar el proceso de presentación de los informes financieros consolidados del grupo.\n\n"
+            f"Responsabilidades del auditor en relación con la auditoría de los estados financieros Consolidados\n"
+            f"Nuestros objetivos son obtener una seguridad razonable de que los estados financieros consolidados en su conjunto están libres de errores materiales, debido a fraude o error, y emitir un informe de auditoría que contiene nuestra opinión. Una seguridad razonable es un alto grado de seguridad, pero no garantiza que una auditoría realizada de acuerdo con las Normas Internacionales de Auditoría modificadas por el ICPARD siempre detecte un error material cuando existe.\n"
+            f"Evaluamos la presentación general, la estructura y el contenido de los estados financieros consolidados, incluyendo las revelaciones, y obtenemos evidencia suficiente y adecuada en relación con la información financiera de las entidades o actividades empresariales dentro del grupo para expresar una opinión sobre los estados financieros consolidados. Somos los únicos responsables de nuestra opinión de auditoría.\n"
+            f"El socio del encargo de la auditoría que origina este informe de auditoría emitido por un auditor independiente es {aud} (Exequátur: {exq} · Registro ICPARD: {icp}).\n\n"
+            f"NOTAS Y OBSERVACIONES DEL EXPEDIENTE\n{notas or 'Sin observaciones adicionales registradas.'}\n\n"
+            f"({firma}) | Fecha: {fecha_hoy}\n"
+            f"Dirección: {dir_txt}"
+        )
+
+    # Modelo 3: Entidades Cotizadas / Listadas (01-Opinion-Limpia-Entidades-Cotizadas.docx)
+    return (
+        f"INFORME DE LOS AUDITORES INDEPENDIENTES\n"
+        f"[Entidades Cotizadas / Listadas / Sociedades S.A. · Opinión Limpia / Sin Salvedades]\n"
+        f"A los Accionistas y/o Consejo de Administración o denominación similar de “{ent}” ({id_ref})\n\n"
+        f"Opinión\n"
+        f"Hemos auditado los estados financieros de “{ent}” (Entidad), que comprenden el balance general / estado de situación financiera al {per}, y los estados del resultado integral, cambios en el patrimonio neto y flujos de efectivo correspondientes al período/año terminado en esa fecha, así como las notas explicativas a los estados financieros que incluyen un resumen de las políticas contables significativas.\n"
+        f"En nuestra opinión, los estados financieros adjuntos presentan razonablemente, en todos los aspectos materiales, la situación financiera de “{ent}” al {per}, su desempeño financiero y sus flujos de efectivo por el período/año terminado en dicha fecha, de acuerdo con las Normas Internacionales de Información Financiera.\n\n"
+        f"Fundamento de la opinión\n"
+        f"Hemos llevado a cabo nuestra auditoría de acuerdo con las Normas Internacionales de Auditoría modificadas por el Instituto de Contadores Públicos Autorizados de la República Dominicana (ICPARD). Nuestras responsabilidades bajo estas normas se describen más adelante en la sección “Responsabilidades del auditor en relación con la auditoría de los estados financieros” de nuestro informe. Somos independientes de la Entidad de acuerdo con el Código de Ética para Profesionales de la Contabilidad del Consejo de Normas Internacionales de Ética para Contadores (Código de Ética del IESBA) y los requerimientos de ética que son aplicables a nuestra auditoría de los estados financieros en la República Dominicana emitidos por el Instituto de Contadores Públicos Autorizados de la República Dominicana (ICPARD). Hemos cumplido con las demás responsabilidades éticas de conformidad con el Código de Ética del ICPARD y los requerimientos de ética del IESBA. Consideramos que la evidencia de auditoría que hemos obtenido es suficiente y adecuada para proporcionar una base para nuestra opinión.\n\n"
+        f"Asuntos Clave de la Auditoría\n"
+        f"(En los casos de entidades de intermediación financiera, véase Circular SIB 002-17)\n"
+        f"Los asuntos clave de auditoría son aquellos asuntos que, a nuestro juicio profesional, fueron de mayor importancia en nuestra auditoría de los estados financieros del período actual. Estos asuntos han sido tratados en el contexto de la auditoría de los estados financieros en su conjunto, y en la formación de nuestra opinión de auditoría sobre estos, y no expresamos una opinión por separado sobre esos asuntos.\n"
+        f"{asuntos_clave_texto}\n\n"
+        f"Otra Información\n"
+        f"Ver Anexo no. 1 relacionado a la Resolución 23-02-2017 Acta no. 12-2016-2018 “Aplicación de la NIA 720 (Revisada) Responsabilidades del Auditor con respecto a la Otra Información” del ICPARD.\n"
+        f"La gerencia es responsable por la otra información. La otra información comprende {detalle_otra_info} (pero no incluye los estados financieros ni nuestro correspondiente informe de auditoría sobre los mismos) — Modalidad: {modalidad_otra_info}.\n\n"
+        f"Responsabilidades de la administración y de los responsables de gobierno corporativo en relación con los estados financieros\n"
+        f"La administración de la Entidad es responsable de la preparación y presentación razonable de los estados financieros de conformidad con las Normas Internacionales de Información Financiera, y del control interno que la administración considere necesario para permitir la preparación de estados financieros libres de errores materiales debido a fraude o error.\n"
+        f"En la preparación de los estados financieros, la administración es responsable de evaluar la capacidad de la entidad para continuar como un negocio en marcha revelando, según corresponda, los asuntos relacionados con negocio en marcha y utilizando la base contable de negocio en marcha, salvo que la administración tenga la intención de liquidar la entidad o cesar sus operaciones, o bien no exista otra alternativa realista.\n"
+        f"Los responsables del gobierno corporativo de la entidad son responsables de supervisar el proceso de presentación de los informes financieros de la Entidad.\n\n"
+        f"{responsabilidades_comunes}\n\n"
+        f"NOTAS Y OBSERVACIONES DEL EXPEDIENTE\n{notas or 'Sin observaciones adicionales registradas.'}\n\n"
+        f"El socio del encargo de la auditoría que origina este informe de auditoría emitido por un auditor independiente es {aud} (Exequátur: {exq} · Registro ICPARD: {icp}).\n"
+        f"({firma}) | Fecha: {fecha_hoy}\n"
+        f"Dirección: {dir_txt}"
+    )
+
+
+def generar_docx_bytes(
+    titulo: str,
+    informe_texto: str,
+    df_esf: pd.DataFrame,
+    df_er: pd.DataFrame,
+    df_flujo: pd.DataFrame,
+    df_capital: pd.DataFrame,
+    df_conciliacion: pd.DataFrame | None = None,
+    df_ir2: pd.DataFrame | None = None,
+) -> bytes:
+    try:
+        docx_mod = importlib.import_module("docx")
+        doc = docx_mod.Document()
+        doc.add_heading(titulo, level=1)
+        for par in informe_texto.split("\n\n"):
+            if par.strip():
+                doc.add_paragraph(par.strip())
+
+        for nombre_sec, df_sec in [
+            ("Conciliación y Cuadre de Estados", df_conciliacion if isinstance(df_conciliacion, pd.DataFrame) else pd.DataFrame()),
+            ("Estado de Situación Financiera (Anexo A1)", df_esf),
+            ("Estado de Resultados (Anexo B1)", df_er),
+            ("Estado de Flujo de Efectivo", df_flujo),
+            ("Estado de Capital / Patrimonio", df_capital),
+            ("Plantilla / Determinación IR-2", df_ir2 if isinstance(df_ir2, pd.DataFrame) else pd.DataFrame()),
+        ]:
+            if isinstance(df_sec, pd.DataFrame) and not df_sec.empty:
+                doc.add_heading(nombre_sec, level=2)
+                cols = list(df_sec.columns)
+                tbl = doc.add_table(rows=1, cols=len(cols))
+                for j, c in enumerate(cols):
+                    tbl.rows[0].cells[j].text = str(c)
+                for _, row in df_sec.iterrows():
+                    cells = tbl.add_row().cells
+                    for j, c in enumerate(cols):
+                        cells[j].text = str(row[c])
+
+        buf = io.BytesIO()
+        doc.save(buf)
+        return buf.getvalue()
+    except Exception:
+        bloques_xml: list[str] = [f"<w:p><w:r><w:t>{titulo}</w:t></w:r></w:p>"]
+        for linea in informe_texto.splitlines():
+            limpio = linea.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            bloques_xml.append(f"<w:p><w:r><w:t>{limpio}</w:t></w:r></w:p>")
+        for nombre_sec, df_sec in [
+            ("Estado de Situación", df_esf),
+            ("Estado de Resultados", df_er),
+            ("Flujo de Efectivo", df_flujo),
+            ("Estado de Capital", df_capital),
+        ]:
+            if isinstance(df_sec, pd.DataFrame) and not df_sec.empty:
+                bloques_xml.append(f"<w:p><w:r><w:t>=== {nombre_sec} ===</w:t></w:r></w:p>")
+                for _, r in df_sec.iterrows():
+                    txt_r = " | ".join(f"{k}: {v}" for k, v in r.items()).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    bloques_xml.append(f"<w:p><w:r><w:t>{txt_r}</w:t></w:r></w:p>")
+
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body>{''.join(bloques_xml)}</w:body></w:document>"
+        )
+        out_zip = io.BytesIO()
+        with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                "</Types>",
+            )
+            zf.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr("word/document.xml", doc_xml)
+        return out_zip.getvalue()
 
 
 def generar_excel_completo(
@@ -1127,40 +1776,128 @@ def generar_excel_completo(
     df_er: pd.DataFrame,
     df_flujo: pd.DataFrame,
     df_capital: pd.DataFrame,
+    df_conciliacion: pd.DataFrame | None = None,
     df_comp_esf: pd.DataFrame | None = None,
     df_comp_er: pd.DataFrame | None = None,
+    df_ir2: pd.DataFrame | None = None,
 ) -> bytes:
     limpio = normalizar_id_fiscal(id_fiscal)
     banco = obtener_banco_acumulado_entidad(limpio)
+    esf_limpio = normalizar_df_situacion(df_esf)
+    er_limpio = normalizar_df_resultados(df_er)
+    fe_limpio = filtrar_y_redondear_sin_decimales(df_flujo, ["Monto"]) if isinstance(df_flujo, pd.DataFrame) and not df_flujo.empty else _df_flujo_vacio()
+    ec_limpio = filtrar_y_redondear_sin_decimales(df_capital, ["Saldo_En_Situacion"]) if isinstance(df_capital, pd.DataFrame) and not df_capital.empty else _df_capital_vacio()
+
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        (df_esf if not df_esf.empty else _df_esf_vacio()).to_excel(writer, sheet_name="Estado_Situacion", index=False)
-        (df_er if not df_er.empty else _df_er_vacio()).to_excel(writer, sheet_name="Estado_Resultados", index=False)
-        (df_flujo if not df_flujo.empty else pd.DataFrame(columns=["Actividad", "Concepto", "Monto"])).to_excel(writer, sheet_name="Flujo_Efectivo", index=False)
-        (df_capital if not df_capital.empty else pd.DataFrame(columns=["Componente_Patrimonial", "Saldo_En_Situacion"])).to_excel(writer, sheet_name="Estado_Capital", index=False)
+        if isinstance(df_conciliacion, pd.DataFrame) and not df_conciliacion.empty:
+            df_conciliacion.to_excel(writer, sheet_name="Conciliacion_Cuadre", index=False)
+        (esf_limpio if not esf_limpio.empty else _df_esf_vacio()).to_excel(writer, sheet_name="Situacion_Anexo_A1", index=False)
+        (er_limpio if not er_limpio.empty else _df_er_vacio()).to_excel(writer, sheet_name="Resultados_Anexo_B1", index=False)
+        fe_limpio.to_excel(writer, sheet_name="Flujo_Efectivo", index=False)
+        ec_limpio.to_excel(writer, sheet_name="Estado_Capital", index=False)
         if modo_comparativo:
             if isinstance(df_comp_esf, pd.DataFrame) and not df_comp_esf.empty:
                 df_comp_esf.to_excel(writer, sheet_name="Comp_Situacion", index=False)
             if isinstance(df_comp_er, pd.DataFrame) and not df_comp_er.empty:
                 df_comp_er.to_excel(writer, sheet_name="Comp_Resultados", index=False)
-        (pd.DataFrame(banco) if banco else pd.DataFrame(columns=["Periodo", "Estado", "Total_Activos", "Total_Ingresos", "Resultado_Neto"])).to_excel(writer, sheet_name="Banco_Periodos", index=False)
+        if isinstance(df_ir2, pd.DataFrame) and not df_ir2.empty:
+            df_ir2.to_excel(writer, sheet_name="Creacion_IR2", index=False)
+        (pd.DataFrame(banco) if banco else pd.DataFrame(columns=["Periodo", "Estado", "Total_Activos", "Total_Ingresos", "Resultado_Neto"])).to_excel(
+            writer, sheet_name="Banco_Periodos", index=False
+        )
     return output.getvalue()
 
 
 # ==============================================================================
-# 7. GESTIÓN DE ESTADO SEGURA (CERO STREAMLITWIDGETALREADYINSTANTIATEDERROR)
+# 9. IA INTEGRADA PARA MANTENIMIENTO AUTÓNOMO Y ACTUALIZACIÓN DEL SISTEMA ONLINE
+# ==============================================================================
+def ejecutar_ia_mantenimiento(
+    instruccion_usuario: str,
+    codigo_actual: str,
+    usar_gemini_api: bool = True,
+) -> dict[str, Any]:
+    prompt_limpio = (instruccion_usuario or "").strip()
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+    if not api_key and hasattr(st, "secrets"):
+        try:
+            api_key = str(st.secrets.get("GEMINI_API_KEY", "") or st.secrets.get("GOOGLE_API_KEY", ""))
+        except Exception:
+            api_key = ""
+
+    prompt_enriquecido = (
+        f"Eres un ingeniero senior de sistemas contables y de auditoría en Python/Streamlit para República Dominicana. "
+        f"Analiza la solicitud de mantenimiento y responde con un diagnóstico claro y, si aplica, un bloque de código Python válido "
+        f"sin decimales ni cuentas < 0.01.\n\nSolicitud: {prompt_limpio}\n\nLongitud del archivo actual: {len(codigo_actual)} caracteres."
+    )
+
+    if usar_gemini_api and api_key:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+            payload = {"contents": [{"parts": [{"text": prompt_enriquecido}]}]}
+            resp = requests.post(url, json=payload, timeout=25)
+            resp.raise_for_status()
+            data = resp.json()
+            texto_ia = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+            )
+            if texto_ia.strip():
+                return {
+                    "motor": "Gemini API (Integrado Online)",
+                    "prompt_optimizado": prompt_enriquecido,
+                    "respuesta": texto_ia.strip(),
+                }
+        except Exception:
+            pass
+
+    respuesta_local = (
+        f"[Motor Autónomo Interno del Sistema · Sin dependencia externa]\n"
+        f"Objetivo detectado: {prompt_limpio}\n"
+        f"Verificación automática: el archivo '{Path(__file__).name}' tiene {len(codigo_actual.splitlines())} líneas.\n"
+        f"Reglas activas aplicadas: (1) exclusión de cuentas con monto absoluto < 0.01, "
+        f"(2) redondeo sin decimales en montos y estados, (3) separación de Flujo de Efectivo y Estado de Capital, "
+        f"(4) conciliación de cuadre y reportería ICPARD/NIA, (5) autoguardado persistente en SQLite.\n"
+        f"Puedes probar o editar directamente el parche/código en el editor de pruebas en línea y aplicarlo con un clic."
+    )
+    return {
+        "motor": "Motor Autónomo Local del Sistema (100% Integrado)",
+        "prompt_optimizado": prompt_enriquecido,
+        "respuesta": respuesta_local,
+    }
+
+
+def validar_sintaxis_python(codigo: str) -> tuple[bool, str]:
+    try:
+        ast.parse(codigo)
+        return True, "Sintaxis Python válida (AST verificado sin errores)."
+    except SyntaxError as exc:
+        return False, f"Error de sintaxis en línea {exc.lineno}: {exc.msg}"
+
+
+# ==============================================================================
+# 10. GESTIÓN DE ESTADO SEGURA (CERO STREAMLITWIDGETALREADYINSTANTIATEDERROR)
 # ==============================================================================
 def inicializar_estado() -> None:
     inicializar_bd()
     defaults: dict[str, Any] = {
-        "rnc_empresa": "",
-        "razon_social_empresa": "",
-        "estado_dgii": "",
+        "rnc_empresa": "131224385",
+        "razon_social_empresa": "DEJA INDUSTRIAL, EIRL",
+        "estado_dgii": "ACTIVO",
         "periodo_fiscal": "30 de septiembre de 2026",
         "estado_expediente": "EN_PROCESO",
         "cpa_nombre": "Lic. Pedro Aníbal Baldera Rondón",
         "cpa_exequatur": "260-02",
         "cpa_icpard": "9545",
+        "firma_auditoria": "Baldera Santos y Asociados, SRL",
+        "direccion_auditoria": "Brisas del Este, Santo Domingo Este, República Dominicana · licpedrobaldera@gmail.com",
+        "marco_cumplimiento_rd": "el Código Tributario de la República Dominicana (Ley 11-92), la Ley General de las Sociedades Comerciales y Empresas Individuales de Responsabilidad Limitada (Ley 479-08) y las normativas aplicables del ICPARD",
+        "marco_imagen_fiel": "las Normas Internacionales de Información Financiera para Pequeñas y Medianas Entidades (NIIF para PYMES) / Normas Internacionales de Información Financiera (NIIF) aplicables en la República Dominicana",
+        "modalidad_otra_info": "Recibida previo a la emisión del informe",
+        "detalle_otra_info": "el informe de gestión y demás anexos complementarios del período auditado",
+        "asuntos_clave_texto": "Descripción del asunto: Evaluaciones de ingresos, cuentas por cobrar/pagar y cierre fiscal al período auditado.\nExplicación de importancia: Materialidad y relevancia en la presentación razonable de los estados financieros.\nTratamiento en auditoría: Pruebas sustantivas, revisión documental y conciliación de saldos.",
         "notas_expediente": "",
         "archivo_origen_actual": "",
         "datos_extraidos": {},
@@ -1168,13 +1905,19 @@ def inicializar_estado() -> None:
         "porcentaje_carga_doc": 0,
         "estado_situacion": _df_esf_vacio(),
         "estado_resultados": _df_er_vacio(),
-        "flujo_efectivo": pd.DataFrame(),
-        "estado_capital": pd.DataFrame(),
+        "flujo_efectivo": _df_flujo_vacio(),
+        "estado_capital": _df_capital_vacio(),
+        "df_ir2_actual": pd.DataFrame(),
+        "plantilla_ir2_nombre": "Plantilla_IR2_Activa",
+        "tipo_informe_icpard": MODELOS_INFORME_ICPARD[0],
         "modo_comparativo_eeff": False,
         "periodos_comparar": [],
         "cambios_guardados_para_informe": False,
         "ultimo_hash_guardado": "",
         "ultimo_timestamp_guardado": "",
+        "ia_prompt_borrador": "",
+        "ia_respuesta_ultima": "",
+        "ia_codigo_prueba": "",
         "_parches_widgets": {},
     }
     for k, v in defaults.items():
@@ -1207,7 +1950,9 @@ def _construir_payload() -> dict[str, Any]:
     for p in datos_ext.get("paginas", []) or []:
         paginas_sin_bytes.append(
             {
+                "archivo": p.get("archivo", ""),
                 "pagina": p.get("pagina"),
+                "pagina_archivo": p.get("pagina_archivo"),
                 "total_paginas": p.get("total_paginas"),
                 "texto": p.get("texto", ""),
                 "tiene_imagen": bool(p.get("imagen_png")),
@@ -1224,14 +1969,23 @@ def _construir_payload() -> dict[str, Any]:
         "cpa_nombre": st.session_state.get("cpa_nombre", ""),
         "cpa_exequatur": st.session_state.get("cpa_exequatur", ""),
         "cpa_icpard": st.session_state.get("cpa_icpard", ""),
+        "firma_auditoria": st.session_state.get("firma_auditoria", ""),
+        "direccion_auditoria": st.session_state.get("direccion_auditoria", ""),
+        "marco_cumplimiento_rd": st.session_state.get("marco_cumplimiento_rd", ""),
+        "marco_imagen_fiel": st.session_state.get("marco_imagen_fiel", ""),
+        "modalidad_otra_info": st.session_state.get("modalidad_otra_info", ""),
+        "detalle_otra_info": st.session_state.get("detalle_otra_info", ""),
+        "asuntos_clave_texto": st.session_state.get("asuntos_clave_texto", ""),
         "notas_expediente": st.session_state.get("notas_expediente", ""),
         "archivo_origen": st.session_state.get("archivo_origen_actual", ""),
         "modo_comparativo_eeff": bool(st.session_state.get("modo_comparativo_eeff", False)),
+        "tipo_informe_icpard": st.session_state.get("tipo_informe_icpard", ""),
         "datos_extraidos": datos_ext_limpio,
-        "estado_situacion": _df_a_records(st.session_state.get("estado_situacion")),
-        "estado_resultados": _df_a_records(st.session_state.get("estado_resultados")),
+        "estado_situacion": _df_a_records(normalizar_df_situacion(st.session_state.get("estado_situacion"))),
+        "estado_resultados": _df_a_records(normalizar_df_resultados(st.session_state.get("estado_resultados"))),
         "flujo_efectivo": _df_a_records(st.session_state.get("flujo_efectivo")),
         "estado_capital": _df_a_records(st.session_state.get("estado_capital")),
+        "ir2_casillas": _df_a_records(st.session_state.get("df_ir2_actual")),
     }
 
 
@@ -1285,22 +2039,37 @@ def cargar_entidad_y_periodo(id_fiscal: str, periodo_fiscal: str | None = None, 
         estado_dgii_val = datos.get("estado_dgii", "") or st.session_state.get("estado_dgii", "")
         estado_exp_val = exp.get("estado_expediente", "EN_PROCESO")
         cpa_nom_val = datos.get("cpa_nombre", st.session_state.get("cpa_nombre", ""))
-        cpa_exeq_val = datos.get("cpa_exequatur", "")
-        cpa_icp_val = datos.get("cpa_icpard", "")
+        cpa_exeq_val = datos.get("cpa_exequatur", st.session_state.get("cpa_exequatur", "260-02"))
+        cpa_icp_val = datos.get("cpa_icpard", st.session_state.get("cpa_icpard", "9545"))
         notas_val = exp.get("notas_periodo", "")
         st.session_state["archivo_origen_actual"] = exp.get("archivo_origen", "")
         st.session_state["datos_extraidos"] = datos.get("datos_extraidos", {})
         st.session_state["modo_comparativo_eeff"] = bool(datos.get("modo_comparativo_eeff", False))
+        if datos.get("tipo_informe_icpard") in MODELOS_INFORME_ICPARD:
+            st.session_state["tipo_informe_icpard"] = datos.get("tipo_informe_icpard")
+        for campo_extra in (
+            "firma_auditoria",
+            "direccion_auditoria",
+            "marco_cumplimiento_rd",
+            "marco_imagen_fiel",
+            "modalidad_otra_info",
+            "detalle_otra_info",
+            "asuntos_clave_texto",
+        ):
+            if datos.get(campo_extra) is not None:
+                st.session_state[campo_extra] = datos.get(campo_extra)
 
         esf_rows = datos.get("estado_situacion", []) or []
         er_rows = datos.get("estado_resultados", []) or []
         fe_rows = datos.get("flujo_efectivo", []) or []
         ec_rows = datos.get("estado_capital", []) or []
+        ir2_rows = datos.get("ir2_casillas", []) or []
 
-        st.session_state["estado_situacion"] = pd.DataFrame(esf_rows) if esf_rows else _df_esf_vacio()
-        st.session_state["estado_resultados"] = pd.DataFrame(er_rows) if er_rows else _df_er_vacio()
-        st.session_state["flujo_efectivo"] = pd.DataFrame(fe_rows) if fe_rows else pd.DataFrame()
-        st.session_state["estado_capital"] = pd.DataFrame(ec_rows) if ec_rows else pd.DataFrame()
+        st.session_state["estado_situacion"] = normalizar_df_situacion(pd.DataFrame(esf_rows)) if esf_rows else _df_esf_vacio()
+        st.session_state["estado_resultados"] = normalizar_df_resultados(pd.DataFrame(er_rows)) if er_rows else _df_er_vacio()
+        st.session_state["flujo_efectivo"] = filtrar_y_redondear_sin_decimales(pd.DataFrame(fe_rows), ["Monto"]) if fe_rows else _df_flujo_vacio()
+        st.session_state["estado_capital"] = filtrar_y_redondear_sin_decimales(pd.DataFrame(ec_rows), ["Saldo_En_Situacion"]) if ec_rows else _df_capital_vacio()
+        st.session_state["df_ir2_actual"] = filtrar_y_redondear_sin_decimales(pd.DataFrame(ir2_rows), ["Valor"]) if ir2_rows else pd.DataFrame()
         st.session_state["ultimo_hash_guardado"] = exp.get("hash_contenido", "")
         st.session_state["ultimo_timestamp_guardado"] = exp.get("actualizado_en", "")
         st.session_state["cambios_guardados_para_informe"] = True
@@ -1309,15 +2078,16 @@ def cargar_entidad_y_periodo(id_fiscal: str, periodo_fiscal: str | None = None, 
         estado_dgii_val = st.session_state.get("estado_dgii", "")
         estado_exp_val = "EN_PROCESO"
         cpa_nom_val = st.session_state.get("cpa_nombre", "")
-        cpa_exeq_val = st.session_state.get("cpa_exequatur", "")
-        cpa_icp_val = st.session_state.get("cpa_icpard", "")
+        cpa_exeq_val = st.session_state.get("cpa_exequatur", "260-02")
+        cpa_icp_val = st.session_state.get("cpa_icpard", "9545")
         notas_val = ""
         st.session_state["archivo_origen_actual"] = ""
         st.session_state["datos_extraidos"] = {}
         st.session_state["estado_situacion"] = _df_esf_vacio()
         st.session_state["estado_resultados"] = _df_er_vacio()
-        st.session_state["flujo_efectivo"] = pd.DataFrame()
-        st.session_state["estado_capital"] = pd.DataFrame()
+        st.session_state["flujo_efectivo"] = _df_flujo_vacio()
+        st.session_state["estado_capital"] = _df_capital_vacio()
+        st.session_state["df_ir2_actual"] = pd.DataFrame()
         st.session_state["ultimo_hash_guardado"] = ""
         st.session_state["cambios_guardados_para_informe"] = False
 
@@ -1409,13 +2179,13 @@ def on_seleccionar_coincidencia_dgii() -> None:
 
 
 # ==============================================================================
-# 8. INICIALIZACIÓN Y BARRA LATERAL
+# 11. INICIALIZACIÓN Y BARRA LATERAL
 # ==============================================================================
 inicializar_estado()
 _aplicar_parches_widgets()
 
 with st.sidebar:
-    st.header("🏢 Datos de la Entidad y CPA")
+    st.header("🏢 Entidad, Períodos y CPA")
 
     entidades_guardadas = listar_entidades()
     if entidades_guardadas:
@@ -1499,7 +2269,7 @@ with st.sidebar:
             st.caption(f"Búsqueda por nombre temporalmente no disponible: {exc}")
 
     st.text_input(
-        "Período Fiscal Auditado",
+        "Período Fiscal / Alcance Auditado",
         key="periodo_fiscal",
         placeholder="Ej: 30 de septiembre de 2026",
         on_change=on_cambio_campo_o_tab,
@@ -1531,37 +2301,41 @@ with st.sidebar:
         )
 
     st.markdown("### ✒️ Credenciales del Auditor CPA")
-    st.text_input("Nombre del Contador / Firma Auditora", key="cpa_nombre", on_change=on_cambio_campo_o_tab)
+    st.text_input("Nombre del Contador / Socio Encargo", key="cpa_nombre", on_change=on_cambio_campo_o_tab)
     st.text_input("Número de Exequátur", key="cpa_exequatur", on_change=on_cambio_campo_o_tab)
     st.text_input("Código Registro ICPARD", key="cpa_icpard", on_change=on_cambio_campo_o_tab)
+    st.text_input("Firma de Auditoría", key="firma_auditoria", on_change=on_cambio_campo_o_tab)
+    st.text_input("Dirección / Contacto del Informe", key="direccion_auditoria", on_change=on_cambio_campo_o_tab)
 
     if st.session_state.get("ultimo_timestamp_guardado"):
         st.caption(f"✅ Autoguardado activo · {st.session_state['ultimo_timestamp_guardado']}")
 
 
 # ==============================================================================
-# 9. CUERPO PRINCIPAL: PASO 1 (VISOR + % CARGA), PASO 2 (A1/B1/EEFF/FLUJO/CAP),
-#    PASO 3 (BANCO MULTI-AÑO, COMPARATIVO VS PERÍODO ACTUAL, MATRICES E INFORME)
+# 12. CUERPO PRINCIPAL: PESTAÑAS DE PRODUCCIÓN 100/100
 # ==============================================================================
-st.title("📊 Sistema Integral de Auditoría y Estados Financieros (NIIF / NIA - RD)")
+st.title("📊 Sistema Integral de Auditoría, IR-2 y Estados Financieros (RD)")
 st.caption(
-    "Autoguardado en cada clic/Tab · Padrón DGII cada 20 min · Anexo A1/B1 · Flujo de Efectivo y Capital · Período o Comparativo"
+    "Carga hasta 10 GB multiformato/multidocumento · Anexo A1/B1 (≥ 0.01 y sin decimales) · Flujo y Capital separados · Conciliación · IR-2 · Reportería ICPARD/NIA e IA"
 )
 
-tab1, tab2, tab3, tab4 = st.tabs(
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
     [
-        "1️⃣ Cargar y Ver Documento Online (% y Páginas)",
-        "2️⃣ Anexo A1/B1 · EEFF · Flujo y Capital",
-        "3️⃣ Período vs. Comparativo · Banco · Matrices",
-        "4️⃣ Clientes en BD y Bitácora",
+        "1️⃣ Carga Multiformato (10 GB) y Visor",
+        "2️⃣ Anexo A1/B1 · Flujo, Capital y Cuadre",
+        "3️⃣ Período vs. Comparativo y Banco",
+        "4️⃣ Creación del IR-2 (Plantillas IA)",
+        "5️⃣ Reportería ICPARD/NIA, Impresión y Exportación",
+        "6️⃣ Mantenimiento IA y Bitácora",
     ]
 )
 
 with tab1:
-    st.subheader("Paso 1 · Importar Documento y Visualizar en Línea Página por Página")
-    archivo_subido = st.file_uploader(
-        "Selecciona el documento (ej. ESTADOS FINANCIEROS DEL SISTEMA DEJA.pdf, IR-2, Excel, CSV, TXT, imagen)",
-        type=["pdf", "png", "jpg", "jpeg", "xlsx", "xls", "csv", "txt"],
+    st.subheader("Paso 1 · Carga Multiformato y Multidocumento (Hasta 10 GB) con Visor en Línea")
+    archivos_subidos = st.file_uploader(
+        "Selecciona uno o varios archivos (PDF, Excel, Word .docx, CSV, TXT, imágenes) — Límite hasta 10 GB",
+        type=["pdf", "png", "jpg", "jpeg", "xlsx", "xls", "docx", "csv", "txt"],
+        accept_multiple_files=True,
     )
 
     pct_actual = int(st.session_state.get("porcentaje_carga_doc", 0))
@@ -1570,27 +2344,55 @@ with tab1:
     if pct_actual > 0:
         prog_txt.caption(f"Porcentaje de carga actual: {pct_actual}%")
 
-    if st.button("⚡ Cargar y Procesar Documento Online (%)", type="primary"):
-        if archivo_subido is None:
-            st.warning("Selecciona primero un archivo para cargar.")
+    if st.button("⚡ Cargar y Procesar Documentos en Línea (%)", type="primary"):
+        if not archivos_subidos:
+            st.warning("Selecciona al menos un archivo para cargar.")
         elif len(normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))) not in (9, 11):
             st.warning("Ingresa o valida primero un RNC (9 dígitos) o Cédula/RNC (11 dígitos) en la barra lateral.")
         else:
-            extraido = extraer_documento_pagina_a_pagina(
-                archivo_subido,
+            extraido = extraer_multiples_documentos_pagina_a_pagina(
+                archivos_subidos,
                 progress_bar=prog_bar,
                 status_placeholder=prog_txt,
             )
             st.session_state["porcentaje_carga_doc"] = 100
             st.session_state["datos_extraidos"] = extraido
-            st.session_state["archivo_origen_actual"] = archivo_subido.name
+            st.session_state["archivo_origen_actual"] = extraido.get("archivo_nombre", "")
             st.session_state["pagina_actual_doc"] = 1
             st.session_state["cambios_guardados_para_informe"] = False
-            autoguardar_ahora(
-                accion_log="CARGA_DOCUMENTO_PAGINA",
-                detalle_log=f"Cargado '{archivo_subido.name}' ({extraido.get('total_paginas', 1)} pág.) al 100%.",
+
+            df_esf_auto, df_er_auto = extraer_anexo_a1_y_b1_desde_documento(extraido)
+            df_fe_auto, df_ec_auto = generar_flujo_efectivo_y_estado_capital(
+                df_esf_auto,
+                df_er_auto,
+                normalizar_id_fiscal(st.session_state.get("rnc_empresa", "")),
+                st.session_state.get("periodo_fiscal", "30 de septiembre de 2026"),
             )
-            st.success(f"Documento '{archivo_subido.name}' cargado al 100% y listo para ver página por página.")
+            st.session_state["estado_situacion"] = df_esf_auto
+            st.session_state["estado_resultados"] = df_er_auto
+            st.session_state["flujo_efectivo"] = df_fe_auto
+            st.session_state["estado_capital"] = df_ec_auto
+
+            plantilla_auto = construir_plantilla_ir2_desde_documento_y_eeff(
+                nombre_plantilla=f"Plantilla_IR2_{st.session_state.get('rnc_empresa', '')}",
+                datos_extraidos=extraido,
+                df_esf=df_esf_auto,
+                df_er=df_er_auto,
+            )
+            st.session_state["df_ir2_actual"] = pd.DataFrame(plantilla_auto["casillas_ir2"])
+            guardar_plantilla_ir2_bd(
+                nombre_plantilla=plantilla_auto["nombre_plantilla"],
+                descripcion="Plantilla generada automáticamente desde documentos cargados en Paso 1.",
+                origen_archivo=extraido.get("archivo_nombre", ""),
+                estructura=plantilla_auto,
+            )
+
+            autoguardar_ahora(
+                accion_log="CARGA_MULTIDOCUMENTO",
+                detalle_log=f"Cargados {len(archivos_subidos)} archivo(s) ({extraido.get('total_paginas', 1)} pág.) y extraídos A1/B1/IR-2.",
+            )
+            st.success("Documentos cargados al 100% y estados/plantilla IR-2 actualizados automáticamente.")
+            st.rerun()
 
     doc_data = st.session_state.get("datos_extraidos") or {}
     paginas_doc = doc_data.get("paginas") or []
@@ -1623,7 +2425,10 @@ with tab1:
                 st.rerun()
 
         pagina_activa = paginas_doc[pag_idx_actual - 1]
-        st.markdown(f"**Mostrando Página {pagina_activa.get('pagina', pag_idx_actual)} de {total_p}**")
+        st.markdown(
+            f"**Página {pagina_activa.get('pagina', pag_idx_actual)} de {total_p}** "
+            f"· Archivo: `{pagina_activa.get('archivo', '')}` (pág. {pagina_activa.get('pagina_archivo', 1)})"
+        )
 
         col_vis1, col_vis2 = st.columns([1, 1])
         with col_vis1:
@@ -1634,7 +2439,7 @@ with tab1:
                     use_container_width=True,
                 )
             else:
-                st.info("Vista visual no disponible para este formato; revisa el contenido extraído a la derecha.")
+                st.info("Vista visual no disponible para este formato; revisa el texto extraído a la derecha.")
         with col_vis2:
             st.text_area(
                 f"Contenido extraído de la Página {pagina_activa.get('pagina', pag_idx_actual)}",
@@ -1645,11 +2450,12 @@ with tab1:
 
 
 with tab2:
-    st.subheader("Paso 2 · Anexo A1 (Situación Conciliada), Anexo B1 (Resultados), Flujo y Capital")
+    st.subheader("Paso 2 · Anexo A1 (Situación), Anexo B1 (Resultados), Flujo de Efectivo, Estado de Capital y Conciliación")
+    st.caption("Regla activa: se excluyen cuentas con monto < 0.01 y todas las cifras se presentan redondeadas sin decimales.")
 
     col_act1, col_act2, col_act3 = st.columns([2, 1.5, 1.5])
     with col_act1:
-        if st.button("🏛️ Ejecutar y Llenar EEFF desde Anexo A1 y B1 (NIIF / NIA / Leyes RD)", type="primary", use_container_width=True):
+        if st.button("🏛️ Extraer Anexo A1 y A2/B1 y Construir Estados", type="primary", use_container_width=True):
             df_esf_ext, df_er_ext = extraer_anexo_a1_y_b1_desde_documento(st.session_state.get("datos_extraidos") or {})
             df_fe_gen, df_ec_gen = generar_flujo_efectivo_y_estado_capital(
                 df_esf=df_esf_ext,
@@ -1662,11 +2468,7 @@ with tab2:
             st.session_state["flujo_efectivo"] = df_fe_gen
             st.session_state["estado_capital"] = df_ec_gen
             st.session_state["cambios_guardados_para_informe"] = False
-            autoguardar_ahora(
-                accion_log="GENERAR_EEFF_A1_B1",
-                detalle_log="Estado de Situación (Anexo A1), Resultados (Anexo B1), Flujo y Capital generados.",
-            )
-            st.success("Estados generados desde Anexo A1 y Anexo B1. Revisa, edita o borra líneas y guarda antes de emitir matrices e informe.")
+            autoguardar_ahora("EXTRAER_A1_B1", "Anexo A1, Anexo B1, Flujo y Capital extraídos (>= 0.01, sin decimales).")
             st.rerun()
 
     with col_act2:
@@ -1679,42 +2481,42 @@ with tab2:
             )
             st.session_state["flujo_efectivo"] = df_fe_gen
             st.session_state["estado_capital"] = df_ec_gen
-            st.session_state["cambios_guardados_para_informe"] = False
-            autoguardar_ahora("RECALCULAR_FLUJO_CAPITAL", "Flujo de Efectivo y Estado de Capital actualizados.")
+            autoguardar_ahora("RECALCULAR_FLUJO_CAPITAL", "Flujo de Efectivo y Estado de Capital recalculados.")
             st.rerun()
 
     with col_act3:
         if st.button("💾 Guardar Cambios Antes de Matrices e Informe", use_container_width=True):
-            df_fe_gen, df_ec_gen = generar_flujo_efectivo_y_estado_capital(
-                df_esf=st.session_state.get("estado_situacion", _df_esf_vacio()),
-                df_er=st.session_state.get("estado_resultados", _df_er_vacio()),
-                id_fiscal=normalizar_id_fiscal(st.session_state.get("rnc_empresa", "")),
-                periodo_actual=st.session_state.get("periodo_fiscal", "30 de septiembre de 2026"),
+            df_esf_n = normalizar_df_situacion(st.session_state.get("estado_situacion", _df_esf_vacio()))
+            df_er_n = normalizar_df_resultados(st.session_state.get("estado_resultados", _df_er_vacio()))
+            df_fe_n, df_ec_n = generar_flujo_efectivo_y_estado_capital(
+                df_esf_n,
+                df_er_n,
+                normalizar_id_fiscal(st.session_state.get("rnc_empresa", "")),
+                st.session_state.get("periodo_fiscal", "30 de septiembre de 2026"),
             )
-            st.session_state["flujo_efectivo"] = df_fe_gen
-            st.session_state["estado_capital"] = df_ec_gen
-            autoguardar_ahora("GUARDAR_PRE_INFORME", "Cambios guardados y confirmados antes de matrices e informe.")
+            st.session_state["estado_situacion"] = df_esf_n
+            st.session_state["estado_resultados"] = df_er_n
+            st.session_state["flujo_efectivo"] = df_fe_n
+            st.session_state["estado_capital"] = df_ec_n
+            autoguardar_ahora("GUARDAR_PRE_INFORME", "Estados guardados y confirmados.")
             st.session_state["cambios_guardados_para_informe"] = True
-            st.success("Cambios guardados en la base de datos. Ya puedes generar matrices e informe.")
+            st.success("Estados guardados y sincronizados en la base de datos.")
 
     st.text_area(
         "Notas y observaciones de auditoría del período (editable)",
         key="notas_expediente",
-        height=75,
+        height=70,
         on_change=on_cambio_campo_o_tab,
     )
 
-    # --- 2A. ESTADO DE SITUACIÓN FINANCIERA (ANEXO A1 CONCILIADO 100/100) ---
-    st.markdown("### 1. Estado de Situación Financiera (Anexo A1 · Conciliado NIIF / Ley 11-92 / Ley 479-08)")
-    df_esf_act = st.session_state.get("estado_situacion")
-    if not isinstance(df_esf_act, pd.DataFrame):
-        df_esf_act = _df_esf_vacio()
+    st.markdown("### 1. Estado de Situación Financiera (Anexo A1 · Cuentas ≥ 0.01 · Sin Decimales)")
+    df_esf_act = normalizar_df_situacion(st.session_state.get("estado_situacion", _df_esf_vacio()))
 
     if not df_esf_act.empty:
         c_del1, c_del2 = st.columns([3, 1])
         with c_del1:
             ops_esf = [
-                f"#{i+1} [{r.get('Codigo','')}] {r.get('Cuenta','')} (RD$ {float(r.get('Monto_Base') or 0):,.2f})"
+                f"#{i+1} [{r.get('Codigo','')}] {r.get('Cuenta','')} ({fmt_entero(r.get('Monto_Ajustado', 0))})"
                 for i, r in df_esf_act.iterrows()
             ]
             sel_del_esf = st.selectbox("Borrar cuenta del Estado de Situación", options=ops_esf, key="sel_del_esf")
@@ -1729,88 +2531,74 @@ with tab2:
                 st.rerun()
 
     df_esf_edit = st.data_editor(df_esf_act, use_container_width=True, num_rows="dynamic", key="editor_esf_a1")
-    if isinstance(df_esf_edit, pd.DataFrame) and not df_esf_edit.empty:
-        df_esf_calc = df_esf_edit.copy()
-        df_esf_calc["Monto_Base"] = pd.to_numeric(df_esf_calc["Monto_Base"], errors="coerce").fillna(0.0)
-        df_esf_calc["Ajuste_Auditoria"] = pd.to_numeric(df_esf_calc["Ajuste_Auditoria"], errors="coerce").fillna(0.0)
-        df_esf_calc["Monto_Ajustado"] = (df_esf_calc["Monto_Base"] + df_esf_calc["Ajuste_Auditoria"]).round(2)
-        st.session_state["estado_situacion"] = df_esf_calc
+    df_esf_calc = normalizar_df_situacion(df_esf_edit)
+    st.session_state["estado_situacion"] = df_esf_calc
 
-    res_esf = calcular_resumen_situacion_y_conciliacion(st.session_state["estado_situacion"])
+    res_esf = calcular_resumen_situacion_y_conciliacion(df_esf_calc)
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total Activos", f"RD$ {res_esf['activos']:,.2f}")
-    m2.metric("Total Pasivos", f"RD$ {res_esf['pasivos']:,.2f}")
-    m3.metric("Total Patrimonio", f"RD$ {res_esf['patrimonio']:,.2f}")
-    if abs(res_esf["diferencia"]) < 0.01:
-        m4.metric("Conciliación ESF", "100/100 (RD$ 0.00)")
+    m1.metric("Total Activos", f"{res_esf['activos']:,}")
+    m2.metric("Total Pasivos", f"{res_esf['pasivos']:,}")
+    m3.metric("Total Patrimonio", f"{res_esf['patrimonio']:,}")
+    if res_esf["diferencia"] == 0:
+        m4.metric("Conciliación ESF", "100/100 (0)")
     else:
-        m4.metric("Diferencia Cuadre ESF", f"RD$ {res_esf['diferencia']:,.2f}")
+        m4.metric("Diferencia Cuadre ESF", f"{res_esf['diferencia']:,}")
 
-    # --- 2B. ESTADO DE RESULTADOS (ANEXO B1) ---
-    st.markdown("### 2. Estado de Resultados / Ganancias o Pérdidas (Anexo B1 · NIIF 15 / Ley 11-92)")
-    df_er_act = st.session_state.get("estado_resultados")
-    if not isinstance(df_er_act, pd.DataFrame):
-        df_er_act = _df_er_vacio()
-
+    st.markdown("### 2. Estado de Resultados / Ganancias o Pérdidas (Anexo B1 · Cuentas ≥ 0.01 · Sin Decimales)")
+    df_er_act = normalizar_df_resultados(st.session_state.get("estado_resultados", _df_er_vacio()))
     df_er_edit = st.data_editor(df_er_act, use_container_width=True, num_rows="dynamic", key="editor_er_b1")
-    if isinstance(df_er_edit, pd.DataFrame) and not df_er_edit.empty:
-        df_er_calc = df_er_edit.copy()
-        df_er_calc["Monto_Base"] = pd.to_numeric(df_er_calc["Monto_Base"], errors="coerce").fillna(0.0)
-        df_er_calc["Ajuste_Auditoria"] = pd.to_numeric(df_er_calc["Ajuste_Auditoria"], errors="coerce").fillna(0.0)
-        df_er_calc["Monto_Ajustado"] = (df_er_calc["Monto_Base"] + df_er_calc["Ajuste_Auditoria"]).round(2)
-        st.session_state["estado_resultados"] = df_er_calc
+    df_er_calc = normalizar_df_resultados(df_er_edit)
+    st.session_state["estado_resultados"] = df_er_calc
 
-    res_er = calcular_resumen_resultados(st.session_state["estado_resultados"])
+    res_er = calcular_resumen_resultados(df_er_calc)
     r1, r2, r3, r4 = st.columns(4)
-    r1.metric("Total Ingresos", f"RD$ {res_er['ingresos']:,.2f}")
-    r2.metric("Total Costos", f"RD$ {res_er['costos']:,.2f}")
-    r3.metric("Total Gastos", f"RD$ {res_er['gastos']:,.2f}")
-    r4.metric("Resultado Neto", f"RD$ {res_er['resultado_neto']:,.2f}")
+    r1.metric("Total Ingresos", f"{res_er['ingresos']:,}")
+    r2.metric("Total Costos", f"{res_er['costos']:,}")
+    r3.metric("Total Gastos", f"{res_er['gastos']:,}")
+    r4.metric("Resultado Neto", f"{res_er['resultado_neto']:,}")
 
-    # --- 2C. FLUJO DE EFECTIVO Y ESTADO DE CAPITAL DESDE SITUACIÓN ---
-    st.markdown("### 3. Estado de Flujo de Efectivo y Estado de Capital (Derivados Automáticamente de Situación)")
-    df_fe_act = st.session_state.get("flujo_efectivo")
-    df_ec_act = st.session_state.get("estado_capital")
-    if not isinstance(df_fe_act, pd.DataFrame) or df_fe_act.empty or not isinstance(df_ec_act, pd.DataFrame) or df_ec_act.empty:
-        df_fe_act, df_ec_act = generar_flujo_efectivo_y_estado_capital(
-            st.session_state["estado_situacion"],
-            st.session_state["estado_resultados"],
+    st.markdown("### 3. Estado de Flujo de Efectivo (Separado · Datos Reales en BD · Sin Decimales)")
+    df_fe_act = filtrar_y_redondear_sin_decimales(st.session_state.get("flujo_efectivo", _df_flujo_vacio()), ["Monto"])
+    if df_fe_act.empty:
+        df_fe_act, df_ec_tmp = generar_flujo_efectivo_y_estado_capital(
+            df_esf_calc,
+            df_er_calc,
             normalizar_id_fiscal(st.session_state.get("rnc_empresa", "")),
             st.session_state.get("periodo_fiscal", "30 de septiembre de 2026"),
         )
         st.session_state["flujo_efectivo"] = df_fe_act
-        st.session_state["estado_capital"] = df_ec_act
+        st.session_state["estado_capital"] = df_ec_tmp
+    st.dataframe(df_fe_act, use_container_width=True, hide_index=True)
 
-    col_fc1, col_fc2 = st.columns(2)
-    with col_fc1:
-        st.markdown("**Estado de Flujo de Efectivo**")
-        st.dataframe(df_fe_act, use_container_width=True, hide_index=True)
-    with col_fc2:
-        st.markdown("**Estado de Capital / Patrimonio**")
-        st.dataframe(df_ec_act, use_container_width=True, hide_index=True)
+    st.markdown("### 4. Estado de Capital / Patrimonio (Separado · Datos Reales en BD · Sin Decimales)")
+    df_ec_act = filtrar_y_redondear_sin_decimales(
+        st.session_state.get("estado_capital", _df_capital_vacio()),
+        ["Saldo_En_Situacion"],
+    )
+    st.dataframe(df_ec_act, use_container_width=True, hide_index=True)
+
+    st.markdown("### 5. Conciliación y Cuadre Integral (Anti-Descuadre)")
+    conc_res = conciliar_estados_y_ir2(
+        df_esf_calc,
+        df_er_calc,
+        df_fe_act,
+        df_ec_act,
+        st.session_state.get("df_ir2_actual"),
+    )
+    st.dataframe(pd.DataFrame(conc_res["filas"]), use_container_width=True, hide_index=True)
 
 
 with tab3:
-    st.subheader("Paso 3 · Modo Período Actual vs. Comparativo Multi-Año · Banco · Matrices e Informe")
+    st.subheader("Paso 3 · Modo Período Actual vs. Comparativo Multi-Año y Banco Histórico")
     rnc_banco = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
     razon_banco = st.session_state.get("razon_social_empresa", "") or "Entidad sin razón social"
     periodo_act = st.session_state.get("periodo_fiscal", "30 de septiembre de 2026")
 
     if len(rnc_banco) not in (9, 11):
-        st.info("Selecciona o valida un RNC (9 dígitos) o Cédula/RNC (11 dígitos) en la barra lateral para administrar el banco y los estados.")
+        st.info("Selecciona o valida un RNC (9 dígitos) o Cédula/RNC (11 dígitos) en la barra lateral.")
     else:
-        if not st.session_state.get("cambios_guardados_para_informe", False):
-            st.warning("Hay ediciones o cambios pendientes de guardar antes de emitir matrices e informe.")
-            if st.button("✅ Guardar y Confirmar Expediente Ahora", type="primary"):
-                autoguardar_ahora("CONFIRMAR_PRE_MATRIZ", "Expediente guardado y confirmado para matrices e informe.")
-                st.session_state["cambios_guardados_para_informe"] = True
-                st.rerun()
-        else:
-            st.success("✅ Expediente guardado y sincronizado en BD. Matrices e informe listos para generar.")
-
-        # Selector explícito: Solo Período Actual vs. Comparativo Multi-Período
         modo_sel = st.radio(
-            "Tipo de presentación de Estados Financieros",
+            "Decisión de presentación de Estados Financieros",
             options=["Solo Período Actual", "Comparativo Multi-Período (Varios Años/Períodos)"],
             index=1 if st.session_state.get("modo_comparativo_eeff", False) else 0,
             horizontal=True,
@@ -1821,9 +2609,6 @@ with tab3:
         if periodo_act and periodo_act not in periodos_disp:
             periodos_disp = [periodo_act] + periodos_disp
 
-        df_comp_esf = pd.DataFrame()
-        df_comp_er = pd.DataFrame()
-
         if st.session_state["modo_comparativo_eeff"]:
             per_comp_sel = st.multiselect(
                 "Selecciona los años / períodos a comparar (de más reciente a anterior)",
@@ -1833,18 +2618,19 @@ with tab3:
             if per_comp_sel:
                 df_comp_esf = construir_estado_comparativo_multi_periodo(rnc_banco, per_comp_sel, "SITUACION")
                 df_comp_er = construir_estado_comparativo_multi_periodo(rnc_banco, per_comp_sel, "RESULTADOS")
-                st.markdown("#### 📊 Estado de Situación Comparativo")
+                st.markdown("#### 📊 Estado de Situación Comparativo (Sin Decimales)")
                 st.dataframe(df_comp_esf, use_container_width=True, hide_index=True)
-                st.markdown("#### 📈 Estado de Resultados Comparativo")
+                st.markdown("#### 📈 Estado de Resultados Comparativo (Sin Decimales)")
                 st.dataframe(df_comp_er, use_container_width=True, hide_index=True)
             else:
                 st.info("Selecciona al menos un período para armar el comparativo.")
         else:
-            st.markdown(f"#### 📄 Estados del Período Actual (`{periodo_act}`)")
-            st.dataframe(st.session_state.get("estado_situacion", _df_esf_vacio()), use_container_width=True, hide_index=True)
-            st.dataframe(st.session_state.get("estado_resultados", _df_er_vacio()), use_container_width=True, hide_index=True)
+            st.markdown(f"#### 📄 Estados del Período Actual (`{periodo_act}`) — Limpio sin Decimales")
+            st.markdown("**Anexo A1 — Estado de Situación**")
+            st.dataframe(normalizar_df_situacion(st.session_state.get("estado_situacion", _df_esf_vacio())), use_container_width=True, hide_index=True)
+            st.markdown("**Anexo B1 — Estado de Resultados**")
+            st.dataframe(normalizar_df_resultados(st.session_state.get("estado_resultados", _df_er_vacio())), use_container_width=True, hide_index=True)
 
-        # Banco histórico multi-período por empresa
         st.markdown("---")
         st.markdown(f"#### 🏦 Banco Histórico Acumulado — `{razon_banco}` (`{rnc_banco}`)")
         col_n1, col_n2 = st.columns([3, 1])
@@ -1889,10 +2675,10 @@ with tab3:
                     if exp_base:
                         datos_base = exp_base.get("datos", {})
                         st.session_state["datos_extraidos"] = sanear_json(datos_base.get("datos_extraidos", {}))
-                        st.session_state["estado_situacion"] = pd.DataFrame(datos_base.get("estado_situacion", [])) if datos_base.get("estado_situacion") else _df_esf_vacio()
-                        st.session_state["estado_resultados"] = pd.DataFrame(datos_base.get("estado_resultados", [])) if datos_base.get("estado_resultados") else _df_er_vacio()
-                        st.session_state["flujo_efectivo"] = pd.DataFrame(datos_base.get("flujo_efectivo", []))
-                        st.session_state["estado_capital"] = pd.DataFrame(datos_base.get("estado_capital", []))
+                        st.session_state["estado_situacion"] = normalizar_df_situacion(pd.DataFrame(datos_base.get("estado_situacion", []))) if datos_base.get("estado_situacion") else _df_esf_vacio()
+                        st.session_state["estado_resultados"] = normalizar_df_resultados(pd.DataFrame(datos_base.get("estado_resultados", []))) if datos_base.get("estado_resultados") else _df_er_vacio()
+                        st.session_state["flujo_efectivo"] = filtrar_y_redondear_sin_decimales(pd.DataFrame(datos_base.get("flujo_efectivo", [])), ["Monto"]) if datos_base.get("flujo_efectivo") else _df_flujo_vacio()
+                        st.session_state["estado_capital"] = filtrar_y_redondear_sin_decimales(pd.DataFrame(datos_base.get("estado_capital", [])), ["Saldo_En_Situacion"]) if datos_base.get("estado_capital") else _df_capital_vacio()
                         _programar_parche_widget("notas_expediente", datos_base.get("notas_expediente", ""))
                         autoguardar_ahora("CLONAR_PERIODO", f"Clonado desde '{per_gestion}' hacia '{periodo_act}'.")
                         st.rerun()
@@ -1908,59 +2694,347 @@ with tab3:
                         else:
                             st.session_state["estado_situacion"] = _df_esf_vacio()
                             st.session_state["estado_resultados"] = _df_er_vacio()
-                            st.session_state["flujo_efectivo"] = pd.DataFrame()
-                            st.session_state["estado_capital"] = pd.DataFrame()
+                            st.session_state["flujo_efectivo"] = _df_flujo_vacio()
+                            st.session_state["estado_capital"] = _df_capital_vacio()
                         st.rerun()
-
-        informe_texto = (
-            f"INFORME FINANCIERO / AUDITORÍA (NIIF / NIA - REPÚBLICA DOMINICANA)\n"
-            f"Modalidad: {modo_sel}\n"
-            f"Entidad: {razon_banco} | RNC/Cédula: {rnc_banco} | Período Actual: {periodo_act}\n"
-            f"Auditor CPA: {st.session_state.get('cpa_nombre', '')} | Exequátur: {st.session_state.get('cpa_exequatur', '')} | ICPARD: {st.session_state.get('cpa_icpard', '')}\n"
-            f"Observaciones: {st.session_state.get('notas_expediente', '') or 'Sin observaciones adicionales.'}"
-        )
-        st.text_area("Vista previa del informe consolidado", value=informe_texto, height=120)
-
-        col_exp1, col_exp2 = st.columns(2)
-        with col_exp1:
-            excel_bytes = generar_excel_completo(
-                id_fiscal=rnc_banco,
-                razon_social=razon_banco,
-                periodo_actual=periodo_act,
-                modo_comparativo=st.session_state["modo_comparativo_eeff"],
-                df_esf=st.session_state.get("estado_situacion", _df_esf_vacio()),
-                df_er=st.session_state.get("estado_resultados", _df_er_vacio()),
-                df_flujo=st.session_state.get("flujo_efectivo", pd.DataFrame()),
-                df_capital=st.session_state.get("estado_capital", pd.DataFrame()),
-                df_comp_esf=df_comp_esf,
-                df_comp_er=df_comp_er,
-            )
-            st.download_button(
-                label="📥 Descargar Matrices + Banco (.xlsx)",
-                data=excel_bytes,
-                file_name=f"eeff_matrices_{rnc_banco}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True,
-            )
-        with col_exp2:
-            st.download_button(
-                label="📄 Descargar Informe (.txt)",
-                data=informe_texto.encode("utf-8"),
-                file_name=f"informe_{rnc_banco}_{periodo_act}.txt",
-                mime="text/plain",
-                use_container_width=True,
-            )
 
 
 with tab4:
-    st.subheader("Catálogo de Empresas / Personas Físicas y Bitácora de Autoguardado")
+    st.subheader("Creación del IR-2 · Plantillas Editables Online y Llenado Automático con IA")
+    st.caption("Convierte los documentos cargados en Paso 1 y los Estados Financieros en plantillas editables para llenar el IR-2 de forma dinámica.")
+
+    col_ir1, col_ir2, col_ir3 = st.columns([2, 1.5, 1.5])
+    with col_ir1:
+        nombre_pl = st.text_input(
+            "Nombre de la Plantilla IR-2",
+            value=st.session_state.get("plantilla_ir2_nombre", "Plantilla_IR2_Activa"),
+            key="input_nombre_plantilla_ir2",
+        )
+    with col_ir2:
+        modelo_base_ir2 = st.selectbox(
+            "Modelo base de requisitos",
+            options=list(PLANTILLAS_IR2_PREDEFINIDAS.keys()),
+            key="sel_modelo_base_ir2",
+        )
+    with col_ir3:
+        st.write("")
+        st.write("")
+        if st.button("🤖 Generar y Llenar IR-2 con IA", type="primary", use_container_width=True):
+            pl_creada = construir_plantilla_ir2_desde_documento_y_eeff(
+                nombre_plantilla=nombre_pl,
+                datos_extraidos=st.session_state.get("datos_extraidos") or {},
+                df_esf=st.session_state.get("estado_situacion", _df_esf_vacio()),
+                df_er=st.session_state.get("estado_resultados", _df_er_vacio()),
+            )
+            df_ir2_nuevo = filtrar_y_redondear_sin_decimales(pd.DataFrame(pl_creada["casillas_ir2"]), ["Valor"])
+            st.session_state["df_ir2_actual"] = df_ir2_nuevo
+            st.session_state["plantilla_ir2_nombre"] = nombre_pl
+            guardar_plantilla_ir2_bd(
+                nombre_plantilla=nombre_pl,
+                descripcion=f"Basada en {modelo_base_ir2} y documentos cargados en Paso 1.",
+                origen_archivo=st.session_state.get("archivo_origen_actual", ""),
+                estructura=pl_creada,
+            )
+            autoguardar_ahora("CREAR_IR2_IA", f"Plantilla '{nombre_pl}' generada y llenada automáticamente.")
+            st.success(f"Plantilla '{nombre_pl}' creada y llenada automáticamente desde los estados financieros y documentos del Paso 1.")
+            st.rerun()
+
+    plantillas_guardadas = listar_plantillas_ir2_bd()
+    if plantillas_guardadas:
+        cols_pl = st.columns([3, 1])
+        with cols_pl[0]:
+            elegida_pl = st.selectbox(
+                "Plantillas IR-2 guardadas en el sistema",
+                options=[p["nombre_plantilla"] for p in plantillas_guardadas],
+                key="sel_plantilla_ir2_bd",
+            )
+        with cols_pl[1]:
+            st.write("")
+            st.write("")
+            if st.button("📂 Cargar Plantilla", use_container_width=True):
+                rec = cargar_plantilla_ir2_bd(elegida_pl)
+                if rec and isinstance(rec.get("estructura"), dict):
+                    cas = rec["estructura"].get("casillas_ir2", [])
+                    if cas:
+                        st.session_state["df_ir2_actual"] = filtrar_y_redondear_sin_decimales(pd.DataFrame(cas), ["Valor"])
+                        st.session_state["plantilla_ir2_nombre"] = elegida_pl
+                        st.rerun()
+
+    df_ir2_act = st.session_state.get("df_ir2_actual")
+    if not isinstance(df_ir2_act, pd.DataFrame) or df_ir2_act.empty:
+        pl_init = construir_plantilla_ir2_desde_documento_y_eeff(
+            nombre_plantilla=nombre_pl,
+            datos_extraidos=st.session_state.get("datos_extraidos") or {},
+            df_esf=st.session_state.get("estado_situacion", _df_esf_vacio()),
+            df_er=st.session_state.get("estado_resultados", _df_er_vacio()),
+        )
+        df_ir2_act = filtrar_y_redondear_sin_decimales(pd.DataFrame(pl_init["casillas_ir2"]), ["Valor"])
+        st.session_state["df_ir2_actual"] = df_ir2_act
+
+    st.markdown("#### ✏️ Interfaz Dinámica Editable — Requisitos y Casillas del IR-2")
+    df_ir2_edit = st.data_editor(df_ir2_act, use_container_width=True, num_rows="dynamic", key="editor_ir2_dinamico")
+    df_ir2_limpio = filtrar_y_redondear_sin_decimales(df_ir2_edit, ["Valor"])
+    st.session_state["df_ir2_actual"] = df_ir2_limpio
+
+    if st.button("💾 Guardar Plantilla IR-2 Editable"):
+        guardar_plantilla_ir2_bd(
+            nombre_plantilla=nombre_pl,
+            descripcion="Plantilla editada manualmente en interfaz dinámica.",
+            origen_archivo=st.session_state.get("archivo_origen_actual", ""),
+            estructura={
+                "nombre_plantilla": nombre_pl,
+                "casillas_ir2": _df_a_records(df_ir2_limpio),
+            },
+        )
+        autoguardar_ahora("GUARDAR_PLANTILLA_IR2", f"Guardada plantilla '{nombre_pl}'.")
+        st.success(f"Plantilla '{nombre_pl}' guardada en la base de datos.")
+
+
+with tab5:
+    st.subheader("Módulo de Reportería · Modelos Oficiales ICPARD / NIA · Conciliación, Impresión y Exportación")
+    rnc_rep = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
+    razon_rep = st.session_state.get("razon_social_empresa", "") or "Entidad Auditada"
+    per_rep = st.session_state.get("periodo_fiscal", "30 de septiembre de 2026")
+
+    tipo_inf_sel = st.selectbox(
+        "Seleccionar modelo oficial de informe de auditoría (ICPARD / NIA)",
+        options=MODELOS_INFORME_ICPARD,
+        index=MODELOS_INFORME_ICPARD.index(st.session_state["tipo_informe_icpard"])
+        if st.session_state.get("tipo_informe_icpard") in MODELOS_INFORME_ICPARD
+        else 0,
+        key="sel_modelo_informe_icpard",
+        on_change=on_cambio_campo_o_tab,
+    )
+    st.session_state["tipo_informe_icpard"] = tipo_inf_sel
+
+    with st.expander("⚙️ Parámetros normativos del modelo seleccionado (Marco / NIA 701 / NIA 720)", expanded=False):
+        if "Cumplimiento" in tipo_inf_sel:
+            st.text_input("Marco de cumplimiento / Legislación RD", key="marco_cumplimiento_rd", on_change=on_cambio_campo_o_tab)
+        elif "Privadas No Cotizadas" in tipo_inf_sel:
+            st.text_input("Marco de imagen fiel (NIIF / NIIF para PYMES)", key="marco_imagen_fiel", on_change=on_cambio_campo_o_tab)
+        else:
+            st.text_area("Asuntos Clave de la Auditoría (NIA 701)", key="asuntos_clave_texto", height=85, on_change=on_cambio_campo_o_tab)
+            st.selectbox(
+                "Otra Información — NIA 720 / Resolución ICPARD 23-02-2017",
+                options=[
+                    "Recibida previo a la emisión del informe",
+                    "Recibida parcialmente previo a la emisión del informe",
+                    "No recibida previo a la emisión del informe",
+                    "No aplica / No existe Otra Información",
+                ],
+                key="modalidad_otra_info",
+                on_change=on_cambio_campo_o_tab,
+            )
+            st.text_input("Descripción de Otra Información", key="detalle_otra_info", on_change=on_cambio_campo_o_tab)
+
+    texto_informe_base = construir_informe_auditoria_icpard(
+        tipo_modelo=tipo_inf_sel,
+        razon_social=razon_rep,
+        rnc=rnc_rep,
+        periodo=per_rep,
+        cpa_nombre=st.session_state.get("cpa_nombre", ""),
+        cpa_exequatur=st.session_state.get("cpa_exequatur", ""),
+        cpa_icpard=st.session_state.get("cpa_icpard", ""),
+        notas=st.session_state.get("notas_expediente", ""),
+        firma_auditoria=st.session_state.get("firma_auditoria", ""),
+        direccion_auditoria=st.session_state.get("direccion_auditoria", ""),
+        marco_cumplimiento_rd=st.session_state.get("marco_cumplimiento_rd", ""),
+        marco_imagen_fiel=st.session_state.get("marco_imagen_fiel", ""),
+        modalidad_otra_info=st.session_state.get("modalidad_otra_info", ""),
+        detalle_otra_info=st.session_state.get("detalle_otra_info", ""),
+        asuntos_clave_texto=st.session_state.get("asuntos_clave_texto", ""),
+    )
+
+    informe_editado = st.text_area(
+        "Transcribir / Editar Informe de Auditoría y Notas en Línea",
+        value=texto_informe_base,
+        height=280,
+        key="editor_informe_auditoria_online",
+    )
+
+    st.markdown("#### 🖨️ Vista Previa en Pantalla e Impresión Directa")
+    col_pr1, col_pr2 = st.columns([3, 1])
+    with col_pr2:
+        if st.button("🖨️ Imprimir / Seleccionar Impresora", type="primary", use_container_width=True):
+            st.components.v1.html("<script>window.print();</script>", height=0)
+
+    esf_rep = normalizar_df_situacion(st.session_state.get("estado_situacion", _df_esf_vacio()))
+    er_rep = normalizar_df_resultados(st.session_state.get("estado_resultados", _df_er_vacio()))
+    fe_rep = filtrar_y_redondear_sin_decimales(st.session_state.get("flujo_efectivo", _df_flujo_vacio()), ["Monto"])
+    ec_rep = filtrar_y_redondear_sin_decimales(st.session_state.get("estado_capital", _df_capital_vacio()), ["Saldo_En_Situacion"])
+    ir2_rep = st.session_state.get("df_ir2_actual")
+    conc_rep = conciliar_estados_y_ir2(esf_rep, er_rep, fe_rep, ec_rep, ir2_rep if isinstance(ir2_rep, pd.DataFrame) else None)
+    df_conc_rep = pd.DataFrame(conc_rep["filas"])
+
+    if not conc_rep["todo_cuadrado"]:
+        st.warning("⚠️ Se detectó diferencia en alguno de los controles de conciliación; revisa la tabla de Conciliación y Cuadre antes de emitir.")
+
+    with st.container():
+        st.markdown('<div class="report-sheet">', unsafe_allow_html=True)
+        st.markdown(f"### {razon_rep} — RNC/Cédula: `{rnc_rep or '—'}` · Período: `{per_rep}`")
+        st.text(informe_editado)
+        st.markdown("**Verificación de Cuadre y Conciliación (Sin Decimales)**")
+        st.dataframe(df_conc_rep, use_container_width=True, hide_index=True)
+        st.markdown("**Anexo A1 — Estado de Situación Financiera (Sin Decimales)**")
+        st.dataframe(esf_rep, use_container_width=True, hide_index=True)
+        st.markdown("**Anexo B1 — Estado de Resultados (Sin Decimales)**")
+        st.dataframe(er_rep, use_container_width=True, hide_index=True)
+        st.markdown("**Estado de Flujo de Efectivo (Sin Decimales)**")
+        st.dataframe(fe_rep, use_container_width=True, hide_index=True)
+        st.markdown("**Estado de Capital / Patrimonio (Sin Decimales)**")
+        st.dataframe(ec_rep, use_container_width=True, hide_index=True)
+        st.markdown("</div>", unsafe_allow_html=True)
+
+    st.markdown("#### 📤 Exportar Reporte y Matrices")
+    c_ex1, c_ex2, c_ex3 = st.columns(3)
+    with c_ex1:
+        docx_bytes = generar_docx_bytes(
+            titulo=f"Estados Financieros e Informe de Auditoría - {razon_rep}",
+            informe_texto=informe_editado,
+            df_esf=esf_rep,
+            df_er=er_rep,
+            df_flujo=fe_rep,
+            df_capital=ec_rep,
+            df_conciliacion=df_conc_rep,
+            df_ir2=ir2_rep if isinstance(ir2_rep, pd.DataFrame) else None,
+        )
+        st.download_button(
+            label="📘 Descargar en Word (.docx)",
+            data=docx_bytes,
+            file_name=f"reporte_eeff_{rnc_rep or 'entidad'}.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            use_container_width=True,
+        )
+    with c_ex2:
+        xlsx_bytes = generar_excel_completo(
+            id_fiscal=rnc_rep,
+            razon_social=razon_rep,
+            periodo_actual=per_rep,
+            modo_comparativo=bool(st.session_state.get("modo_comparativo_eeff", False)),
+            df_esf=esf_rep,
+            df_er=er_rep,
+            df_flujo=fe_rep,
+            df_capital=ec_rep,
+            df_conciliacion=df_conc_rep,
+            df_ir2=ir2_rep if isinstance(ir2_rep, pd.DataFrame) else None,
+        )
+        st.download_button(
+            label="📊 Descargar en Excel (.xlsx)",
+            data=xlsx_bytes,
+            file_name=f"matrices_eeff_{rnc_rep or 'entidad'}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+    with c_ex3:
+        txt_reporte = (
+            f"{informe_editado}\n\n"
+            f"=== CONCILIACION Y CUADRE ===\n{df_conc_rep.to_string(index=False)}\n\n"
+            f"=== ESTADO DE SITUACION (ANEXO A1) ===\n{esf_rep.to_string(index=False)}\n\n"
+            f"=== ESTADO DE RESULTADOS (ANEXO B1) ===\n{er_rep.to_string(index=False)}\n\n"
+            f"=== FLUJO DE EFECTIVO ===\n{fe_rep.to_string(index=False)}\n\n"
+            f"=== ESTADO DE CAPITAL ===\n{ec_rep.to_string(index=False)}\n"
+        )
+        st.download_button(
+            label="📄 Descargar en TXT (.txt)",
+            data=txt_reporte.encode("utf-8"),
+            file_name=f"reporte_eeff_{rnc_rep or 'entidad'}.txt",
+            mime="text/plain",
+            use_container_width=True,
+        )
+
+
+with tab6:
+    st.subheader("Mantenimiento Autónomo con IA · Crear Prompt, Probar y Actualizar Archivos Online")
+    st.caption("Actualiza el sistema desde la propia interfaz sin depender de herramientas externas, con respaldo automático previo.")
+
+    codigo_archivo_actual = Path(__file__).read_text(encoding="utf-8") if Path(__file__).exists() else ""
+
+    prompt_ia_in = st.text_area(
+        "Describe la mejora, función o corrección que deseas crear o aplicar al sistema",
+        value=st.session_state.get("ia_prompt_borrador", ""),
+        height=95,
+        key="input_prompt_mantenimiento_ia",
+    )
+    usar_api_ext = st.checkbox(
+        "Usar Gemini API si hay clave configurada (si no, ejecuta motor autónomo local integrado)",
+        value=True,
+        key="chk_usar_gemini_api",
+    )
+
+    if st.button("🧠 Generar Prompt y Diagnóstico con IA", type="primary"):
+        st.session_state["ia_prompt_borrador"] = prompt_ia_in
+        res_ia = ejecutar_ia_mantenimiento(prompt_ia_in, codigo_archivo_actual, usar_gemini_api=usar_api_ext)
+        st.session_state["ia_respuesta_ultima"] = f"[{res_ia['motor']}]\n\n{res_ia['respuesta']}"
+        autoguardar_ahora("IA_MANTENIMIENTO_PROMPT", f"Prompt procesado: {prompt_ia_in[:80]}")
+
+    if st.session_state.get("ia_respuesta_ultima"):
+        st.text_area(
+            "Resultado de la IA y Prompt Enriquecido",
+            value=st.session_state["ia_respuesta_ultima"],
+            height=190,
+        )
+
+    st.markdown("#### 🧪 Probar y Aplicar Cambios Directamente en los Archivos del Sistema")
+    archivos_proyecto = sorted(
+        [str(p) for p in BASE_DIR.glob("*.py")] + [str(p) for p in BASE_DIR.glob("*.toml")]
+    )
+    archivo_objetivo_str = st.selectbox(
+        "Seleccionar archivo del proyecto para inspeccionar / probar / actualizar",
+        options=archivos_proyecto if archivos_proyecto else [str(Path(__file__))],
+        key="sel_archivo_mantenimiento_sistema",
+    )
+
+    contenido_objetivo = Path(archivo_objetivo_str).read_text(encoding="utf-8") if Path(archivo_objetivo_str).exists() else ""
+    codigo_prueba_edit = st.text_area(
+        "Editor de prueba en línea (puedes pegar o editar código o configuración antes de aplicar)",
+        value=st.session_state.get("ia_codigo_prueba") or contenido_objetivo,
+        height=260,
+        key="editor_codigo_prueba_sistema",
+    )
+    st.session_state["ia_codigo_prueba"] = codigo_prueba_edit
+
+    col_m1, col_m2 = st.columns(2)
+    with col_m1:
+        if st.button("🔍 Probar Sintaxis / Validar en Línea", use_container_width=True):
+            if archivo_objetivo_str.endswith(".py"):
+                ok_s, msg_s = validar_sintaxis_python(codigo_prueba_edit)
+                if ok_s:
+                    st.success(msg_s)
+                else:
+                    st.error(msg_s)
+            else:
+                st.success("Archivo de configuración listo para revisión y guardado.")
+
+    with col_m2:
+        if st.button("🚀 Aplicar Actualización al Sistema (Con Respaldo)", use_container_width=True):
+            if archivo_objetivo_str.endswith(".py"):
+                ok_s, msg_s = validar_sintaxis_python(codigo_prueba_edit)
+                if not ok_s:
+                    st.error(f"No se aplicó por error de sintaxis: {msg_s}")
+                    st.stop()
+
+            BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+            ts_bk = datetime.now().strftime("%Y%m%d_%H%M%S")
+            nombre_bk = f"{Path(archivo_objetivo_str).name}.{ts_bk}.bak"
+            if Path(archivo_objetivo_str).exists():
+                shutil.copy2(archivo_objetivo_str, BACKUP_DIR / nombre_bk)
+
+            Path(archivo_objetivo_str).write_text(codigo_prueba_edit, encoding="utf-8")
+            autoguardar_ahora(
+                "APLICAR_ACTUALIZACION_SISTEMA",
+                f"Actualizado '{archivo_objetivo_str}' (respaldo: {nombre_bk}).",
+            )
+            st.success(f"Archivo '{archivo_objetivo_str}' actualizado. Respaldo guardado en '{BACKUP_DIR / nombre_bk}'.")
+            st.rerun()
+
+    st.markdown("---")
+    st.markdown("#### 📋 Clientes en Base de Datos y Bitácora Cronológica")
     filtro_cli = st.text_input(
         "Buscar cliente en base de datos por RNC, Cédula o Razón Social",
         key="input_filtro_clientes_bd",
         on_change=on_cambio_campo_o_tab,
     )
     lista_cli = listar_entidades(filtro_cli)
-
     if lista_cli:
         st.dataframe(
             [
@@ -1981,7 +3055,6 @@ with tab4:
 
     rnc_bit = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
     if len(rnc_bit) in (9, 11):
-        st.markdown("#### 🕒 Bitácora Cronológica del Expediente")
         eventos = obtener_bitacora(rnc_bit, st.session_state.get("periodo_fiscal", ""), limite=40)
         if eventos:
             st.dataframe(
@@ -2000,6 +3073,6 @@ with tab4:
 
 
 # ==============================================================================
-# 10. AUTOGUARDADO AL FINAL DE CADA CICLO DE RENDERIZADO
+# 13. AUTOGUARDADO AL FINAL DE CADA CICLO DE RENDERIZADO
 # ==============================================================================
 autoguardar_ahora()
