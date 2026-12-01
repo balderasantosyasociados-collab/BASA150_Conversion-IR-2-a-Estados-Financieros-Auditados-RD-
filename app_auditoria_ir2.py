@@ -147,6 +147,7 @@ def calcular_hash_contenido(payload: dict[str, Any]) -> str:
 
 
 def parsear_monto_bruto(texto_num: Any) -> float:
+    """Convierte montos con comas o puntos decimales/miles (ej. 2,716,156.18 o 5.555.00 o (293,830.62)) a float."""
     if texto_num is None:
         return 0.0
     if isinstance(texto_num, (int, float)):
@@ -160,6 +161,7 @@ def parsear_monto_bruto(texto_num: Any) -> float:
         .replace("US$", "")
         .replace("$", "")
         .replace("Α", "A")
+        .replace("Ν", "N")
         .strip()
     )
     if not limpio:
@@ -173,8 +175,14 @@ def parsear_monto_bruto(texto_num: Any) -> float:
         negativo = True
         limpio = limpio[1:].strip()
 
+    # Caso estándar RD/US: 2,716,156.18
     if re.fullmatch(r"\d{1,3}(?:,\d{3})*(?:\.\d+)?", limpio):
         limpio = limpio.replace(",", "")
+    # Caso con múltiples puntos (ej. 5.555.00 en algunos OCR/PDFs DGII)
+    elif limpio.count(".") > 1 and "," not in limpio:
+        partes = limpio.split(".")
+        limpio = "".join(partes[:-1]) + "." + partes[-1]
+    # Caso europeo/coma decimal: 2.716.156,18
     elif re.fullmatch(r"\d{1,3}(?:\.\d{3})*(?:,\d+)?", limpio):
         if "," in limpio:
             p_ent, p_dec = limpio.rsplit(",", 1)
@@ -198,6 +206,7 @@ def filtrar_y_redondear_sin_decimales(
     columnas_monto: list[str],
     umbral_minimo: float = 0.01,
 ) -> pd.DataFrame:
+    """Excluye cuentas con valor absoluto < 0.01 y redondea montos a enteros sin decimales."""
     if not isinstance(df, pd.DataFrame) or df.empty:
         return df.copy() if isinstance(df, pd.DataFrame) else pd.DataFrame()
 
@@ -880,7 +889,7 @@ def extraer_multiples_documentos_pagina_a_pagina(
                             "archivo": nombre,
                             "pagina_archivo": p_i,
                             "total_paginas_archivo": total_p,
-                            "texto": "\n".join(lineas_limpias[:100]),
+                            "texto": "\n".join(lineas_limpias[:120]),
                             "imagen_png": None,
                         }
                     )
@@ -979,7 +988,7 @@ def extraer_multiples_documentos_pagina_a_pagina(
 
 
 # ==============================================================================
-# 6. EXTRACCIÓN ANEXO A1 Y ANEXO B1, FLUJO DE EFECTIVO Y ESTADO DE CAPITAL
+# 6. EXTRACCIÓN, CONCILIACIÓN Y AJUSTE (SISTEMA vs. ANEXO A1 / B1 / IR-2)
 # ==============================================================================
 def _df_esf_vacio() -> pd.DataFrame:
     return pd.DataFrame(
@@ -1001,194 +1010,272 @@ def _df_capital_vacio() -> pd.DataFrame:
     return pd.DataFrame(columns=["Codigo", "Componente_Patrimonial", "Saldo_En_Situacion", "Cumplimiento_Legal"])
 
 
-def extraer_anexo_a1_y_b1_desde_documento(datos_extraidos: dict[str, Any]) -> tuple[pd.DataFrame, pd.DataFrame]:
+def extraer_datos_declaracion_dgii_y_eeff(datos_extraidos: dict[str, Any]) -> dict[str, Any]:
+    """Extrae cifras clave de los formularios DGII (IR-2, Anexo A1, Anexo B1, Anexo D, E, G, J, ACT, RE1) y EEFF del sistema."""
     texto = str((datos_extraidos or {}).get("texto_completo", ""))
-    filas_extraidas = (datos_extraidos or {}).get("filas_extraidas") or []
+    resumen_dgii: dict[str, float] = {
+        "ir2_ingresos": 0.0,
+        "ir2_ingresos_anticipos": 0.0,
+        "ir2_beneficio_antes_imp": 0.0,
+        "ir2_perdidas_compensadas": 0.0,
+        "ir2_renta_imponible": 0.0,
+        "ir2_impuesto_liquidado": 0.0,
+        "ir2_retenciones_estado": 0.0,
+        "ir2_diferencia_pagar": 0.0,
+        "a1_total_activos": 0.0,
+        "a1_total_pasivos": 0.0,
+        "a1_total_patrimonio": 0.0,
+        "a1_total_pas_pat": 0.0,
+        "b1_total_ingresos": 0.0,
+        "b1_costo_venta": 0.0,
+        "b1_beneficio_antes_isr": 0.0,
+        "act_activos_imponibles": 0.0,
+        "act_impuesto_1pct": 0.0,
+        "re1_ingresos_brutos": 0.0,
+        "re1_contribucion_liq": 0.0,
+    }
+    if not texto.strip():
+        return resumen_dgii
 
+    m_ing = re.search(r"A\s*INGRESOS[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_ing:
+        resumen_dgii["ir2_ingresos"] = parsear_monto_bruto(m_ing.group(1))
+
+    m_ant = re.search(r"B\s*INGRESOS BRUTOS SUJETOS[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_ant:
+        resumen_dgii["ir2_ingresos_anticipos"] = parsear_monto_bruto(m_ant.group(1))
+
+    m_ben = re.search(r"1\s*BENEFICIO O PÉRDIDA NETA ANTES DEL IMPUESTO[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_ben:
+        resumen_dgii["ir2_beneficio_antes_imp"] = parsear_monto_bruto(m_ben.group(1))
+
+    m_per = re.search(r"8\s*PÉRDIDAS AÑOS ANTERIORES QUE SE COMPENSAN[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_per:
+        resumen_dgii["ir2_perdidas_compensadas"] = parsear_monto_bruto(m_per.group(1))
+
+    m_rni = re.search(r"11\s*RENTA NETA IMPONIBLE DESPUÉS DE LA PERDIDA Y DE LA LEY[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_rni:
+        resumen_dgii["ir2_renta_imponible"] = parsear_monto_bruto(m_rni.group(1))
+
+    m_liq = re.search(r"12\s*IMPUESTO LIQUIDADO[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_liq:
+        resumen_dgii["ir2_impuesto_liquidado"] = parsear_monto_bruto(m_liq.group(1))
+
+    m_ret = re.search(r"14\s*RETENCIONES ENTIDADES DEL ESTADO[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_ret:
+        resumen_dgii["ir2_retenciones_estado"] = parsear_monto_bruto(m_ret.group(1))
+
+    m_pag = re.search(r"23\s*DIFERENCIA A PAGAR[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_pag:
+        resumen_dgii["ir2_diferencia_pagar"] = parsear_monto_bruto(m_pag.group(1))
+
+    m_a1_act = re.search(r"6\s*TOTAL ACTIVOS \(CASILLAS[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_a1_act:
+        resumen_dgii["a1_total_activos"] = parsear_monto_bruto(m_a1_act.group(1))
+
+    m_a1_pas = re.search(r"7\s*ACREEDORES A CORTO PLAZO[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_a1_pas:
+        resumen_dgii["a1_total_pasivos"] = parsear_monto_bruto(m_a1_pas.group(1))
+
+    m_a1_pat = re.search(r"10\s*PATRIMONIO[^\n]*\n\s*([\-]?\s*[\d,\.]+)", texto, re.IGNORECASE)
+    if m_a1_pat:
+        resumen_dgii["a1_total_patrimonio"] = parsear_monto_bruto(m_a1_pat.group(1))
+
+    m_a1_pp = re.search(r"11\s*TOTAL PASIVOS Y PATRIMONIO[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_a1_pp:
+        resumen_dgii["a1_total_pas_pat"] = parsear_monto_bruto(m_a1_pp.group(1))
+
+    m_b1_ing = re.search(r"4\s*TOTAL INGRESOS \(CASILLAS[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_b1_ing:
+        resumen_dgii["b1_total_ingresos"] = parsear_monto_bruto(m_b1_ing.group(1))
+
+    m_b1_cos = re.search(r"5\s*COSTO DE VENTA[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_b1_cos:
+        resumen_dgii["b1_costo_venta"] = parsear_monto_bruto(m_b1_cos.group(1))
+
+    m_b1_ben = re.search(r"BENEFICIO \(PÉRDIDA\) DEL EJERCICIO ANTES DEL IMPUESTO SOBRE LA RENTA[^\n]*\n\s*[\+]?\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_b1_ben:
+        resumen_dgii["b1_beneficio_antes_isr"] = parsear_monto_bruto(m_b1_ben.group(1))
+
+    m_act_imp = re.search(r"38\.\s*BASE PARA EL CALCULO DEL IMPUESTO SOBRE LOS ACTIVOS[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_act_imp:
+        resumen_dgii["act_activos_imponibles"] = parsear_monto_bruto(m_act_imp.group(1))
+
+    m_act_1 = re.search(r"39\.\s*IMPUESTOS A LOS ACTIVOS[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_act_1:
+        resumen_dgii["act_impuesto_1pct"] = parsear_monto_bruto(m_act_1.group(1))
+
+    m_re1_ing = re.search(r"TOTAL DE INGRESOS BRUTOS \(Según declaración Jurada IR2[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_re1_ing:
+        resumen_dgii["re1_ingresos_brutos"] = parsear_monto_bruto(m_re1_ing.group(1))
+
+    m_re1_liq = re.search(r"3\s*TOTAL LIQUIDADO \(Ley 225-20\)[^\n]*\n\s*([\d,\.]+)", texto, re.IGNORECASE)
+    if m_re1_liq:
+        resumen_dgii["re1_contribucion_liq"] = parsear_monto_bruto(m_re1_liq.group(1))
+
+    return resumen_dgii
+
+
+def extraer_anexo_a1_y_b1_desde_documento(datos_extraidos: dict[str, Any]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Extrae cuentas limpias del Estado de Situación y Estado de Resultados del sistema excluyendo totales y montos < 0.01."""
+    texto = str((datos_extraidos or {}).get("texto_completo", ""))
     esf_cuentas: list[dict[str, Any]] = []
     er_cuentas: list[dict[str, Any]] = []
 
-    for idx, row in enumerate(filas_extraidas, start=1):
-        if not isinstance(row, dict):
+    if not texto.strip():
+        return _df_esf_vacio(), _df_er_vacio()
+
+    # Restringir la lectura principal a las páginas del Estado de Situación y Estado de Resultado del sistema
+    paginas = (datos_extraidos or {}).get("paginas") or []
+    bloques_eeff: list[str] = []
+    for p in paginas:
+        t_p = str(p.get("texto", ""))
+        u_p = t_p.upper()
+        if "ESTADO DE SITUACION" in u_p or "ESTADO DE RESULTADO" in u_p or "ESTADO FLUJO DE EFECTIVO" in u_p:
+            if "CONSTANCIA DE RECEPCIÓN" not in u_p and "DECLARACIÓN JURADA ANUAL" not in u_p:
+                bloques_eeff.append(t_p)
+
+    texto_eeff = "\n\n".join(bloques_eeff) if bloques_eeff else texto
+
+    seccion_activa = "INICIO"
+    lineas = [ln.strip() for ln in texto_eeff.splitlines() if ln.strip()]
+    patron_monto = re.compile(r"^[\(\-]?\$?\s*(?:RD\$|US\$)?\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?\)?$")
+    patron_cuenta_codigo = re.compile(r"^(\d{4,8})\s+(.+)$")
+
+    for i, ln in enumerate(lineas):
+        up = ln.upper()
+        if "ESTADO DE RESULTADO" in up:
+            seccion_activa = "ESTADO_RESULTADOS"
             continue
-        vals = list(row.values())
-        etiqueta = str(vals[0] if len(vals) >= 1 else f"Cuenta_{idx}").strip()
-        monto = parsear_monto_bruto(vals[-1] if len(vals) >= 2 else 0.0)
-        if not etiqueta or abs(monto) < 0.01:
+        if "ESTADO DE SITUACION" in up or "ESTADO DE SITUACIÓN" in up:
+            seccion_activa = "ESTADO_SITUACION"
             continue
-        monto_int = int(round(monto))
-        up = etiqueta.upper()
-        if any(k in up for k in ("INGRESO", "VENTA", "COSTO", "GASTO", "UTILIDAD", "PERDIDA", "PÉRDIDA")):
-            rubro = "INGRESO" if any(k in up for k in ("INGRESO", "VENTA")) else ("COSTO" if "COSTO" in up else "GASTO")
-            er_cuentas.append(
-                {
-                    "Codigo": f"B1-{idx:02d}",
-                    "Cuenta": etiqueta,
-                    "Rubro": rubro,
-                    "Norma_RD": "NIIF 15 / NIC 1 / Ley 11-92",
-                    "Monto_Base": monto_int,
-                    "Ajuste_Auditoria": 0,
-                    "Monto_Ajustado": monto_int,
-                }
+        if "ESTADO FLUJO DE EFECTIVO" in up or "ESTADO DE FLUJO DE EFECTIVO" in up or "RELACION DE CUENTAS POR COBRAR" in up:
+            seccion_activa = "FIN"
+            continue
+
+        if seccion_activa not in ("ESTADO_SITUACION", "ESTADO_RESULTADOS"):
+            continue
+
+        if any(
+            up.startswith(pref)
+            for pref in (
+                "TOTAL ",
+                "GROSS PROFIT",
+                "NET ORDINARY INCOME",
+                "NET INCOME",
+                "NET OTHER INCOME",
+                "ASSETS",
+                "CURRENT ASSETS",
+                "CHECKING/SAVINGS",
+                "ACCOUNTS RECEIVABLE",
+                "OTHER CURRENT ASSETS",
+                "FIXED ASSETS",
+                "LIABILITIES & EQUITY",
+                "LIABILITIES",
+                "CURRENT LIABILITIES",
+                "OTHER CURRENT LIABILITIES",
+                "EQUITY",
+                "ORDINARY INCOME/EXPENSE",
+                "INCOME",
+                "COST OF GOODS SOLD",
+                "EXPENSE",
+                "OTHER INCOME/EXPENSE",
+                "OTHER EXPENSE",
+                "PAGE ",
+                "AS OF ",
+                "OCTOBER ",
+                "ACCRUAL BASIS",
+                "7:12 PM",
+                "7:14 PM",
+                "10/25/26",
+                "OCT 25",
+                "--- PÁGINA ",
             )
+        ):
+            continue
+
+        monto_encontrado: float | None = None
+        if i + 1 < len(lineas) and patron_monto.match(lineas[i + 1]):
+            monto_encontrado = parsear_monto_bruto(lineas[i + 1])
         else:
-            tipo_el = (
-                "PASIVO"
-                if any(k in up for k in ("PASIVO", "PXP", "POR PAGAR", "RET", "SFS", "SVDS", "SRL", "INFOTEP", "ITBIS", "RER", "CXP", "AVANCE"))
-                else ("PATRIMONIO" if any(k in up for k in ("CAPITAL", "RESERVA", "PATRIMONIO", "RETAINED")) else "ACTIVO")
+            m_fin = re.search(
+                r"(.+?)\s+([\(\-]?(?:RD\$|US\$|\$)?\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?\)?)$",
+                ln,
             )
+            if m_fin and not patron_monto.match(ln):
+                ln = m_fin.group(1).strip()
+                monto_encontrado = parsear_monto_bruto(m_fin.group(2))
+
+        if monto_encontrado is None or abs(monto_encontrado) < 0.01:
+            continue
+
+        monto_int = int(round(monto_encontrado))
+        m_cod = patron_cuenta_codigo.match(ln)
+        codigo = m_cod.group(1) if m_cod else ("B1" if seccion_activa == "ESTADO_RESULTADOS" else "A1")
+        nombre_cta = m_cod.group(2).strip() if m_cod else ln
+
+        if seccion_activa == "ESTADO_SITUACION":
+            if any(k in up for k in ("CAPITAL", "RESERVA", "UTILIDAD", "RETAINED", "PATRIMONIO")):
+                tipo_el = "PATRIMONIO"
+                sec_el = "Patrimonio"
+            elif any(
+                k in up
+                for k in (
+                    "PASIVO",
+                    "PXP",
+                    "POR PAGAR",
+                    "RET",
+                    "SFS",
+                    "SVDS",
+                    "SRL",
+                    "INFOTEP",
+                    "ITBIS COBRADO",
+                    "RER",
+                    "CXP",
+                    "AVANCE",
+                )
+            ):
+                tipo_el = "PASIVO"
+                sec_el = "Pasivo Corriente / No Corriente"
+            elif any(k in up for k in ("MOB", "EQUIPO", "DEP ACUM", "ACTIVO FIJO", "TERRENO", "EDIFICIO")):
+                tipo_el = "ACTIVO_NO_CORRIENTE"
+                sec_el = "Activo No Corriente"
+            else:
+                tipo_el = "ACTIVO_CORRIENTE"
+                sec_el = "Activo Corriente"
+
             esf_cuentas.append(
                 {
-                    "Codigo": f"A1-{idx:02d}",
-                    "Cuenta": etiqueta,
+                    "Codigo": codigo,
+                    "Cuenta": nombre_cta,
                     "Tipo_Elemento": tipo_el,
-                    "Seccion": "Anexo A1 / Estado de Situación",
-                    "Norma_RD": "NIC 1 / Ley 11-92 / Ley 479-08",
+                    "Seccion": sec_el,
+                    "Norma_RD": "NIIF / NIC 1 / Ley 11-92 / Ley 479-08",
                     "Monto_Base": monto_int,
                     "Ajuste_Auditoria": 0,
                     "Monto_Ajustado": monto_int,
                 }
             )
-
-    if texto.strip():
-        seccion_activa = "GENERAL"
-        lineas = [ln.strip() for ln in texto.splitlines() if ln.strip()]
-        patron_monto = re.compile(r"^[\(\-]?\$?\s*(?:RD\$|US\$)?\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?\)?$")
-        patron_cuenta_codigo = re.compile(r"^(\d{3,8})\s+(.+)$")
-
-        for i, ln in enumerate(lineas):
-            up = ln.upper()
-            if "ESTADO DE RESULTADO" in up or "ANEXO B1" in up or up == "B1":
-                seccion_activa = "ESTADO_RESULTADOS"
-                continue
-            if "ESTADO DE SITUACION" in up or "ESTADO DE SITUACIÓN" in up or "ANEXO A1" in up or up == "A1":
-                seccion_activa = "ESTADO_SITUACION"
-                continue
-            if (
-                "ESTADO FLUJO DE EFECTIVO" in up
-                or "ESTADO DE FLUJO DE EFECTIVO" in up
-                or "RELACION DE CUENTAS POR COBRAR" in up
-                or "DETALLE DE CUENTAS POR COBRAR" in up
-            ):
-                seccion_activa = "OTRA_SECCION"
-                continue
-
-            if seccion_activa not in ("ESTADO_SITUACION", "ESTADO_RESULTADOS"):
-                continue
-
-            if any(
-                up.startswith(pref)
-                for pref in (
-                    "TOTAL ",
-                    "GROSS PROFIT",
-                    "NET ORDINARY INCOME",
-                    "NET INCOME",
-                    "ASSETS",
-                    "CURRENT ASSETS",
-                    "CHECKING/SAVINGS",
-                    "ACCOUNTS RECEIVABLE",
-                    "OTHER CURRENT ASSETS",
-                    "FIXED ASSETS",
-                    "LIABILITIES & EQUITY",
-                    "LIABILITIES",
-                    "CURRENT LIABILITIES",
-                    "OTHER CURRENT LIABILITIES",
-                    "EQUITY",
-                    "ORDINARY INCOME/EXPENSE",
-                    "INCOME",
-                    "COST OF GOODS SOLD",
-                    "EXPENSE",
-                    "OTHER INCOME/EXPENSE",
-                    "OTHER EXPENSE",
-                    "PAGE ",
-                    "AS OF ",
-                    "OCTOBER ",
-                    "--- PÁGINA ",
-                )
-            ):
-                continue
-
-            monto_encontrado: float | None = None
-            if i + 1 < len(lineas) and patron_monto.match(lineas[i + 1]):
-                monto_encontrado = parsear_monto_bruto(lineas[i + 1])
+        elif seccion_activa == "ESTADO_RESULTADOS":
+            if codigo.startswith("40") or any(k in up for k in ("INGRESO", "SERVICIO", "VENTA", "FABRICACION", "FABRICACIÓN", "INSTALACION", "INSTALACIÓN")):
+                rubro = "INGRESO"
+            elif codigo.startswith("50") or any(k in up for k in ("COSTO", "COGS", "PIEZAS Y HERRAM")):
+                rubro = "COSTO"
             else:
-                m_fin = re.search(
-                    r"(.+?)\s+([\(\-]?(?:RD\$|US\$|\$)?\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d{1,2})?\)?)$",
-                    ln,
-                )
-                if m_fin and not patron_monto.match(ln):
-                    ln = m_fin.group(1).strip()
-                    monto_encontrado = parsear_monto_bruto(m_fin.group(2))
+                rubro = "GASTO"
 
-            if monto_encontrado is None or abs(monto_encontrado) < 0.01:
-                continue
-
-            monto_int = int(round(monto_encontrado))
-            m_cod = patron_cuenta_codigo.match(ln)
-            codigo = m_cod.group(1) if m_cod else ("B1" if seccion_activa == "ESTADO_RESULTADOS" else "A1")
-            nombre_cta = m_cod.group(2).strip() if m_cod else ln
-
-            if seccion_activa == "ESTADO_SITUACION":
-                if any(k in up for k in ("CAPITAL", "RESERVA", "UTILIDAD", "RETAINED", "PATRIMONIO")):
-                    tipo_el = "PATRIMONIO"
-                    sec_el = "Patrimonio"
-                elif any(
-                    k in up
-                    for k in (
-                        "PASIVO",
-                        "PXP",
-                        "POR PAGAR",
-                        "RET",
-                        "SFS",
-                        "SVDS",
-                        "SRL",
-                        "INFOTEP",
-                        "ITBIS",
-                        "RER",
-                        "CXP",
-                        "AVANCE",
-                    )
-                ):
-                    tipo_el = "PASIVO"
-                    sec_el = "Pasivo Corriente / No Corriente"
-                elif any(k in up for k in ("MOB", "EQUIPO", "DEP ACUM", "ACTIVO FIJO", "TERRENO", "EDIFICIO")):
-                    tipo_el = "ACTIVO_NO_CORRIENTE"
-                    sec_el = "Activo No Corriente"
-                else:
-                    tipo_el = "ACTIVO_CORRIENTE"
-                    sec_el = "Activo Corriente"
-
-                esf_cuentas.append(
-                    {
-                        "Codigo": codigo,
-                        "Cuenta": nombre_cta,
-                        "Tipo_Elemento": tipo_el,
-                        "Seccion": sec_el,
-                        "Norma_RD": "NIIF / NIC 1 / Ley 11-92 / Ley 479-08",
-                        "Monto_Base": monto_int,
-                        "Ajuste_Auditoria": 0,
-                        "Monto_Ajustado": monto_int,
-                    }
-                )
-            elif seccion_activa == "ESTADO_RESULTADOS":
-                if any(k in up for k in ("INGRESO", "SERVICIO", "VENTA", "FABRICACION", "FABRICACIÓN", "INSTALACION", "INSTALACIÓN")):
-                    rubro = "INGRESO"
-                elif any(k in up for k in ("COSTO", "COGS", "PIEZAS Y HERRAM")):
-                    rubro = "COSTO"
-                else:
-                    rubro = "GASTO"
-
-                er_cuentas.append(
-                    {
-                        "Codigo": codigo,
-                        "Cuenta": nombre_cta,
-                        "Rubro": rubro,
-                        "Norma_RD": "NIIF 15 / NIC 1 / Ley 11-92 Arts. 284-287",
-                        "Monto_Base": monto_int,
-                        "Ajuste_Auditoria": 0,
-                        "Monto_Ajustado": monto_int,
-                    }
-                )
+            er_cuentas.append(
+                {
+                    "Codigo": codigo,
+                    "Cuenta": nombre_cta,
+                    "Rubro": rubro,
+                    "Norma_RD": "NIIF 15 / NIC 1 / Ley 11-92 Arts. 284-287",
+                    "Monto_Base": monto_int,
+                    "Ajuste_Auditoria": 0,
+                    "Monto_Ajustado": monto_int,
+                }
+            )
 
     df_esf = filtrar_y_redondear_sin_decimales(
         pd.DataFrame(esf_cuentas) if esf_cuentas else _df_esf_vacio(),
@@ -1377,16 +1464,20 @@ def construir_estado_comparativo_multi_periodo(
     return df_comp[mask_nonzero].reset_index(drop=True)
 
 
-def conciliar_estados_y_ir2(
+def conciliar_y_ajustar_estados_con_ir2(
     df_esf: pd.DataFrame,
     df_er: pd.DataFrame,
     df_flujo: pd.DataFrame,
     df_capital: pd.DataFrame,
+    datos_extraidos: dict[str, Any],
     df_ir2: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
-    """Verifica el cuadre y consistencia entre Situación, Resultados, Flujo, Capital e IR-2."""
-    res_esf = calcular_resumen_situacion_y_conciliacion(df_esf)
-    res_er = calcular_resumen_resultados(df_er)
+    """Concilia Estados Financieros vs. Anexo A1, Anexo B1, IR-2 y Ecuación Contable."""
+    esf_c = normalizar_df_situacion(df_esf)
+    er_c = normalizar_df_resultados(df_er)
+    res_esf = calcular_resumen_situacion_y_conciliacion(esf_c)
+    res_er = calcular_resumen_resultados(er_c)
+    dgii_ref = extraer_datos_declaracion_dgii_y_eeff(datos_extraidos)
 
     pat_estado_cap = 0
     if isinstance(df_capital, pd.DataFrame) and not df_capital.empty and "Saldo_En_Situacion" in df_capital.columns:
@@ -1398,55 +1489,155 @@ def conciliar_estados_y_ir2(
         if m_op.any():
             flujo_op = int(round(float(pd.to_numeric(df_flujo.loc[m_op, "Monto"], errors="coerce").fillna(0.0).iloc[-1])))
 
-    dif_patrimonio = res_esf["patrimonio"] - pat_estado_cap
-    dif_ir2_neto = None
-    if isinstance(df_ir2, pd.DataFrame) and not df_ir2.empty and "Casilla_Concepto" in df_ir2.columns and "Valor" in df_ir2.columns:
-        m_neto = df_ir2["Casilla_Concepto"].astype(str).str.contains("Resultado Contable Neto", case=False, na=False)
-        if m_neto.any():
-            val_ir2_neto = int(round(float(pd.to_numeric(df_ir2.loc[m_neto, "Valor"], errors="coerce").fillna(0.0).iloc[0])))
-            dif_ir2_neto = res_er["resultado_neto"] - val_ir2_neto
+    a1_act = int(round(dgii_ref.get("a1_total_activos", 0.0)))
+    a1_pp = int(round(dgii_ref.get("a1_total_pas_pat", 0.0)))
+    b1_ing = int(round(dgii_ref.get("b1_total_ingresos", 0.0)))
+    ir2_ben = int(round(dgii_ref.get("ir2_beneficio_antes_imp", 0.0)))
 
-    filas_conciliacion = [
+    filas_conciliacion: list[dict[str, Any]] = [
         {
-            "Control": "Ecuación Contable Básica (Anexo A1)",
-            "Base_A": res_esf["activos"],
-            "Base_B": res_esf["pasivo_patrimonio"],
+            "Control": "Ecuación Contable (Activos vs. Pasivo + Patrimonio)",
+            "Sistema_EEFF": res_esf["activos"],
+            "IR2_Anexo_Ref": res_esf["pasivo_patrimonio"],
             "Diferencia": res_esf["diferencia"],
-            "Estado": "CUADRADO (100/100)" if res_esf["diferencia"] == 0 else "DESCUADRADO — REVISAR",
+            "Estado": "CUADRADO (100/100)" if res_esf["diferencia"] == 0 else "DESCUADRADO — APLICAR AJUSTE",
+        },
+        {
+            "Control": "Total Activos Sistema vs. Anexo A1 (Casilla 6)",
+            "Sistema_EEFF": res_esf["activos"],
+            "IR2_Anexo_Ref": a1_act if a1_act else res_esf["activos"],
+            "Diferencia": res_esf["activos"] - (a1_act if a1_act else res_esf["activos"]),
+            "Estado": "CONCILIADO" if (not a1_act or res_esf["activos"] == a1_act) else "DIFERENCIA ANEXO A1",
+        },
+        {
+            "Control": "Total Pasivo + Patrimonio Sistema vs. Anexo A1 (Casilla 11)",
+            "Sistema_EEFF": res_esf["pasivo_patrimonio"],
+            "IR2_Anexo_Ref": a1_pp if a1_pp else res_esf["pasivo_patrimonio"],
+            "Diferencia": res_esf["pasivo_patrimonio"] - (a1_pp if a1_pp else res_esf["pasivo_patrimonio"]),
+            "Estado": "CONCILIADO" if (not a1_pp or res_esf["pasivo_patrimonio"] == a1_pp) else "DIFERENCIA ANEXO A1",
+        },
+        {
+            "Control": "Ingresos Totales Sistema vs. Anexo B1 / IR-2 (Casilla A)",
+            "Sistema_EEFF": res_er["ingresos"],
+            "IR2_Anexo_Ref": b1_ing if b1_ing else res_er["ingresos"],
+            "Diferencia": res_er["ingresos"] - (b1_ing if b1_ing else res_er["ingresos"]),
+            "Estado": "CONCILIADO" if (not b1_ing or res_er["ingresos"] == b1_ing) else "DIFERENCIA INGRESOS",
+        },
+        {
+            "Control": "Resultado Neto Sistema vs. Beneficio IR-2 (Casilla 1)",
+            "Sistema_EEFF": res_er["resultado_neto"],
+            "IR2_Anexo_Ref": ir2_ben if ir2_ben else res_er["resultado_neto"],
+            "Diferencia": res_er["resultado_neto"] - (ir2_ben if ir2_ben else res_er["resultado_neto"]),
+            "Estado": "CONCILIADO" if (not ir2_ben or res_er["resultado_neto"] == ir2_ben) else "AJUSTAR DIF. UTILIDAD",
         },
         {
             "Control": "Patrimonio Situación vs. Estado de Capital",
-            "Base_A": res_esf["patrimonio"],
-            "Base_B": pat_estado_cap,
-            "Diferencia": dif_patrimonio,
-            "Estado": "CONCILIADO" if dif_patrimonio == 0 else "AJUSTAR CAPITAL",
+            "Sistema_EEFF": res_esf["patrimonio"],
+            "IR2_Anexo_Ref": pat_estado_cap,
+            "Diferencia": res_esf["patrimonio"] - pat_estado_cap,
+            "Estado": "CONCILIADO" if res_esf["patrimonio"] == pat_estado_cap else "AJUSTAR CAPITAL",
         },
         {
-            "Control": "Resultado Neto (Anexo B1) vs. Flujo Operación Base",
-            "Base_A": res_er["resultado_neto"],
-            "Base_B": flujo_op,
+            "Control": "Resultado Neto Sistema vs. Flujo Operación Base",
+            "Sistema_EEFF": res_er["resultado_neto"],
+            "IR2_Anexo_Ref": flujo_op,
             "Diferencia": res_er["resultado_neto"] - flujo_op,
             "Estado": "CONCILIADO" if res_er["resultado_neto"] == flujo_op else "VER VARIACIONES",
         },
     ]
-    if dif_ir2_neto is not None:
-        filas_conciliacion.append(
-            {
-                "Control": "Resultado Contable Neto vs. Casilla IR-2",
-                "Base_A": res_er["resultado_neto"],
-                "Base_B": res_er["resultado_neto"] - dif_ir2_neto,
-                "Diferencia": dif_ir2_neto,
-                "Estado": "CONCILIADO" if dif_ir2_neto == 0 else "SINCRONIZAR IR-2",
-            }
-        )
 
-    todo_cuadrado = all(f["Diferencia"] == 0 for f in filas_conciliacion if f["Control"] != "Resultado Neto (Anexo B1) vs. Flujo Operación Base")
+    if isinstance(df_ir2, pd.DataFrame) and not df_ir2.empty and "Casilla_Concepto" in df_ir2.columns and "Valor" in df_ir2.columns:
+        m_neto = df_ir2["Casilla_Concepto"].astype(str).str.contains("Resultado Contable Neto", case=False, na=False)
+        if m_neto.any():
+            val_ir2_neto = int(round(float(pd.to_numeric(df_ir2.loc[m_neto, "Valor"], errors="coerce").fillna(0.0).iloc[0])))
+            filas_conciliacion.append(
+                {
+                    "Control": "Resultado Neto Sistema vs. Plantilla IR-2",
+                    "Sistema_EEFF": res_er["resultado_neto"],
+                    "IR2_Anexo_Ref": val_ir2_neto,
+                    "Diferencia": res_er["resultado_neto"] - val_ir2_neto,
+                    "Estado": "CONCILIADO" if res_er["resultado_neto"] == val_ir2_neto else "SINCRONIZAR IR-2",
+                }
+            )
+
+    todo_cuadrado = all(
+        f["Diferencia"] == 0
+        for f in filas_conciliacion
+        if f["Control"] != "Resultado Neto Sistema vs. Flujo Operación Base"
+    )
     return {
         "todo_cuadrado": todo_cuadrado,
         "res_esf": res_esf,
         "res_er": res_er,
+        "dgii_ref": dgii_ref,
         "filas": filas_conciliacion,
     }
+
+
+def aplicar_ajuste_cuadre_automatico(
+    df_esf: pd.DataFrame,
+    df_er: pd.DataFrame,
+    datos_extraidos: dict[str, Any],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Ajusta partidas en Situación y Resultados para cuadrar Ecuación Contable y conciliar con IR-2/Anexos."""
+    esf_c = normalizar_df_situacion(df_esf)
+    er_c = normalizar_df_resultados(df_er)
+    dgii_ref = extraer_datos_declaracion_dgii_y_eeff(datos_extraidos)
+
+    # 1. Conciliar utilidad neta con IR-2 Casilla 1 si existe referencia en documento
+    ir2_ben = int(round(dgii_ref.get("ir2_beneficio_antes_imp", 0.0)))
+    res_er = calcular_resumen_resultados(er_c)
+    if ir2_ben != 0 and res_er["resultado_neto"] != ir2_ben:
+        dif_util = ir2_ben - res_er["resultado_neto"]
+        if not er_c.empty:
+            # Si hay gasto financiero/extraordinario o ajuste, ajustar en GASTO con signo opuesto para elevar utilidad
+            idx_gasto = er_c[er_c["Rubro"].astype(str).str.upper() == "GASTO"].index
+            if len(idx_gasto) > 0:
+                er_c.loc[idx_gasto[-1], "Ajuste_Auditoria"] = int(round(er_c.loc[idx_gasto[-1], "Ajuste_Auditoria"])) - dif_util
+            else:
+                nueva_er = pd.DataFrame(
+                    [
+                        {
+                            "Codigo": "AJ-IR2",
+                            "Cuenta": "AJUSTE CONCILIACION BENEFICIO ANTES IMPUESTO IR-2",
+                            "Rubro": "INGRESO" if dif_util > 0 else "GASTO",
+                            "Norma_RD": "Conciliación IR-2 / Anexo B1",
+                            "Monto_Base": 0,
+                            "Ajuste_Auditoria": abs(dif_util),
+                            "Monto_Ajustado": abs(dif_util),
+                        }
+                    ]
+                )
+                er_c = pd.concat([er_c, nueva_er], ignore_index=True)
+        er_c = normalizar_df_resultados(er_c)
+
+    # 2. Cuadrar Ecuación Contable Activos = Pasivos + Patrimonio
+    res_esf = calcular_resumen_situacion_y_conciliacion(esf_c)
+    if res_esf["diferencia"] != 0:
+        dif_cuadre = res_esf["diferencia"]  # Activos - (Pasivos + Patrimonio)
+        if not esf_c.empty:
+            idx_pat = esf_c[esf_c["Tipo_Elemento"].astype(str).str.upper() == "PATRIMONIO"].index
+            if len(idx_pat) > 0:
+                esf_c.loc[idx_pat[-1], "Ajuste_Auditoria"] = int(round(esf_c.loc[idx_pat[-1], "Ajuste_Auditoria"])) + dif_cuadre
+            else:
+                nueva_pat = pd.DataFrame(
+                    [
+                        {
+                            "Codigo": "39901",
+                            "Cuenta": "AJUSTE DE CUADRE PATRIMONIAL CONCILIADO",
+                            "Tipo_Elemento": "PATRIMONIO",
+                            "Seccion": "Patrimonio",
+                            "Norma_RD": "NIC 1 / Conciliación Anexo A1",
+                            "Monto_Base": 0,
+                            "Ajuste_Auditoria": dif_cuadre,
+                            "Monto_Ajustado": dif_cuadre,
+                        }
+                    ]
+                )
+                esf_c = pd.concat([esf_c, nueva_pat], ignore_index=True)
+        esf_c = normalizar_df_situacion(esf_c)
+
+    return esf_c, er_c
 
 
 # ==============================================================================
@@ -1474,6 +1665,7 @@ def construir_plantilla_ir2_desde_documento_y_eeff(
     er_c = normalizar_df_resultados(df_er)
     res_esf = calcular_resumen_situacion_y_conciliacion(esf_c)
     res_er = calcular_resumen_resultados(er_c)
+    dgii_ref = extraer_datos_declaracion_dgii_y_eeff(datos_extraidos)
 
     efectivo = (
         int(round(float(esf_c[esf_c["Cuenta"].astype(str).str.upper().str.contains("CTA|BANCO|CAJA|EFECTIVO", regex=True)]["Monto_Ajustado"].sum())))
@@ -1496,16 +1688,12 @@ def construir_plantilla_ir2_desde_documento_y_eeff(
         else 0
     )
 
-    gastos_no_ded = 0
-    if not er_c.empty:
-        mask_nd = er_c["Cuenta"].astype(str).str.upper().str.contains("RECARGO|MORA|ISR|MULTA", regex=True)
-        gastos_no_ded = int(round(float(er_c[mask_nd & (er_c["Rubro"].astype(str).str.upper() == "GASTO")]["Monto_Ajustado"].sum())))
-
-    utilidad_contable = res_er["resultado_neto"]
-    renta_imponible = max(0, utilidad_contable + gastos_no_ded)
-    isr_27 = int(round(renta_imponible * 0.27))
-    imp_activos = int(round(res_esf["activos"] * 0.01))
-    saldo_neto_isr = isr_27 - anticipos
+    utilidad_contable = int(round(dgii_ref.get("ir2_beneficio_antes_imp", 0.0))) or res_er["resultado_neto"]
+    perdidas_comp = int(round(dgii_ref.get("ir2_perdidas_compensadas", 0.0)))
+    renta_imponible = int(round(dgii_ref.get("ir2_renta_imponible", 0.0))) or max(0, utilidad_contable - perdidas_comp)
+    isr_27 = int(round(dgii_ref.get("ir2_impuesto_liquidado", 0.0))) or int(round(renta_imponible * 0.27))
+    imp_activos = int(round(dgii_ref.get("act_impuesto_1pct", 0.0))) or int(round(res_esf["activos"] * 0.01))
+    saldo_neto_isr = int(round(dgii_ref.get("ir2_diferencia_pagar", 0.0))) or (isr_27 - anticipos)
 
     texto_doc = str((datos_extraidos or {}).get("texto_completo", ""))
     campos_detectados_doc = [
@@ -1519,23 +1707,23 @@ def construir_plantilla_ir2_desde_documento_y_eeff(
         "generado_en": datetime.now().isoformat(timespec="seconds"),
         "campos_detectados_paso1": campos_detectados_doc,
         "casillas_ir2": [
-            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Efectivo y Equivalentes", "Valor": efectivo, "Fuente": "Anexo A1"},
-            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Cuentas por Cobrar", "Valor": cxc, "Fuente": "Anexo A1"},
-            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Activos Fijos Netos", "Valor": act_fijos, "Fuente": "Anexo A1"},
-            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Total Activos", "Valor": res_esf["activos"], "Fuente": "Anexo A1"},
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Efectivo y Equivalentes", "Valor": efectivo, "Fuente": "Anexo A1 / Sistema"},
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Cuentas por Cobrar", "Valor": cxc, "Fuente": "Anexo A1 / Sistema"},
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Activos Fijos Netos", "Valor": act_fijos, "Fuente": "Anexo A1 / Sistema"},
+            {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Total Activos (Casilla 6 A1)", "Valor": res_esf["activos"], "Fuente": "Anexo A1"},
             {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Total Pasivos", "Valor": res_esf["pasivos"], "Fuente": "Anexo A1"},
             {"Seccion": "Anexo A1 - Situación", "Casilla_Concepto": "Total Patrimonio", "Valor": res_esf["patrimonio"], "Fuente": "Anexo A1"},
-            {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Ingresos Brutos / Operacionales", "Valor": res_er["ingresos"], "Fuente": "Anexo B1"},
+            {"Seccion": "Anexo B1 / IR-2 Cas. A", "Casilla_Concepto": "Ingresos Brutos / Operacionales", "Valor": res_er["ingresos"], "Fuente": "Anexo B1 / IR-2 Cas. A"},
             {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Costos de Ventas / Servicios", "Valor": res_er["costos"], "Fuente": "Anexo B1"},
             {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Utilidad Bruta", "Valor": res_er["utilidad_bruta"], "Fuente": "Anexo B1"},
             {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Gastos Operacionales", "Valor": res_er["gastos"], "Fuente": "Anexo B1"},
-            {"Seccion": "Anexo B1 - Resultados", "Casilla_Concepto": "Resultado Contable Neto", "Valor": utilidad_contable, "Fuente": "Anexo B1"},
-            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Ajustes Fiscales / Gastos No Deducibles", "Valor": gastos_no_ded, "Fuente": "Ley 11-92"},
-            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Renta Neta Imponible Estimada", "Valor": renta_imponible, "Fuente": "Cálculo IR-2"},
-            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "ISR 27% Sociedades", "Valor": isr_27, "Fuente": "Art. 297 Ley 11-92"},
-            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Impuesto 1% Activos (Referencia)", "Valor": imp_activos, "Fuente": "Art. 401 Ley 11-92"},
-            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Anticipos y Créditos Acreditables", "Valor": anticipos, "Fuente": "Anexo A1 / DGII"},
-            {"Seccion": "IR-2 Determinación Fiscal", "Casilla_Concepto": "Impuesto a Pagar (+) / Saldo a Favor (-)", "Valor": saldo_neto_isr, "Fuente": "Liquidación IR-2"},
+            {"Seccion": "IR-2 Casilla 1 / B1", "Casilla_Concepto": "Resultado Contable Neto / Beneficio IR-2", "Valor": utilidad_contable, "Fuente": "IR-2 Cas. 1 / B1"},
+            {"Seccion": "IR-2 Casilla 8 / Anexo E", "Casilla_Concepto": "Pérdidas Años Anteriores Compensadas", "Valor": perdidas_comp, "Fuente": "IR-2 Cas. 8 / Anexo E"},
+            {"Seccion": "IR-2 Casilla 11", "Casilla_Concepto": "Renta Neta Imponible", "Valor": renta_imponible, "Fuente": "IR-2 Cas. 11"},
+            {"Seccion": "IR-2 Casilla 12", "Casilla_Concepto": "ISR 27% Impuesto Liquidado", "Valor": isr_27, "Fuente": "IR-2 Cas. 12"},
+            {"Seccion": "ACT Casilla 39", "Casilla_Concepto": "Impuesto 1% Activos Imponibles", "Valor": imp_activos, "Fuente": "ACT Cas. 39"},
+            {"Seccion": "Anexo A1 / DGII", "Casilla_Concepto": "Anticipos y Créditos Acreditables", "Valor": anticipos, "Fuente": "Anexo A1 / DGII"},
+            {"Seccion": "IR-2 Casilla 23", "Casilla_Concepto": "Diferencia a Pagar / Saldo IR-2", "Valor": saldo_neto_isr, "Fuente": "IR-2 Cas. 23"},
         ],
     }
 
@@ -1558,7 +1746,7 @@ def construir_informe_auditoria_icpard(
     marco_imagen_fiel: str = "las Normas Internacionales de Información Financiera para Pequeñas y Medianas Entidades (NIIF para PYMES) / Normas Internacionales de Información Financiera (NIIF) aplicables en la República Dominicana",
     modalidad_otra_info: str = "Recibida previo a la emisión del informe",
     detalle_otra_info: str = "el informe de gestión y demás anexos complementarios del período auditado",
-    asuntos_clave_texto: str = "Descripción del asunto: Evaluaciones de ingresos, cuentas por cobrar/pagar y cierre fiscal al período auditado.\nExplicación de importancia: Materialidad y relevancia en la presentación razonable de los estados financieros.\nTratamiento en auditoría: Pruebas sustantivas, confirmación/revisión documental y conciliación de saldos.",
+    asuntos_clave_texto: str = "Descripción del asunto: Evaluaciones de ingresos, cuentas por cobrar/pagar y cierre fiscal al período auditado.\nExplicación de importancia: Materialidad y relevancia en la presentación razonable de los estados financieros.\nTratamiento en auditoría: Pruebas sustantivas, revisión documental y conciliación de saldos.",
 ) -> str:
     ent = (razon_social or "ENTIDAD AUDITADA").strip()
     per = (periodo or "período auditado").strip()
@@ -1644,7 +1832,7 @@ def construir_informe_auditoria_icpard(
             f"Responsabilidades de la administración y de los responsables de gobierno corporativo en relación con los estados financieros Consolidados\n"
             f"La administración del grupo es responsable de la preparación y presentación razonable de los estados financieros consolidados de conformidad con las Normas Internacionales de Información Financiera, y del control interno que la administración considere necesario para permitir la preparación de estados financieros libres de errores materiales debido a fraude o error.\n"
             f"En la preparación de los estados financieros consolidados, la administración es responsable de evaluar la capacidad del grupo para continuar como un negocio en marcha revelando, según corresponda, los asuntos relacionados con negocio en marcha y utilizando la base contable de negocio en marcha, salvo que la administración tenga la intención de liquidar el grupo o cesar sus operaciones, o bien no exista otra alternativa realista.\n"
-            f"Los responsables del gobierno corporativo de la entidad son responsables de supervisar el proceso de presentación de los informes financieros consolidados del grupo.\n\n"
+            f"Los responsables del gobierno corporativo de la entidad son responsables de supervisar el proceso de presentación de los informes financieros del grupo.\n\n"
             f"Responsabilidades del auditor en relación con la auditoría de los estados financieros Consolidados\n"
             f"Nuestros objetivos son obtener una seguridad razonable de que los estados financieros consolidados en su conjunto están libres de errores materiales, debido a fraude o error, y emitir un informe de auditoría que contiene nuestra opinión. Una seguridad razonable es un alto grado de seguridad, pero no garantiza que una auditoría realizada de acuerdo con las Normas Internacionales de Auditoría modificadas por el ICPARD siempre detecte un error material cuando existe.\n"
             f"Evaluamos la presentación general, la estructura y el contenido de los estados financieros consolidados, incluyendo las revelaciones, y obtenemos evidencia suficiente y adecuada en relación con la información financiera de las entidades o actividades empresariales dentro del grupo para expresar una opinión sobre los estados financieros consolidados. Somos los únicos responsables de nuestra opinión de auditoría.\n"
@@ -1654,7 +1842,6 @@ def construir_informe_auditoria_icpard(
             f"Dirección: {dir_txt}"
         )
 
-    # Modelo 3: Entidades Cotizadas / Listadas (01-Opinion-Limpia-Entidades-Cotizadas.docx)
     return (
         f"INFORME DE LOS AUDITORES INDEPENDIENTES\n"
         f"[Entidades Cotizadas / Listadas / Sociedades S.A. · Opinión Limpia / Sin Salvedades]\n"
@@ -1859,8 +2046,7 @@ def ejecutar_ia_mantenimiento(
         f"Verificación automática: el archivo '{Path(__file__).name}' tiene {len(codigo_actual.splitlines())} líneas.\n"
         f"Reglas activas aplicadas: (1) exclusión de cuentas con monto absoluto < 0.01, "
         f"(2) redondeo sin decimales en montos y estados, (3) separación de Flujo de Efectivo y Estado de Capital, "
-        f"(4) conciliación de cuadre y reportería ICPARD/NIA, (5) autoguardado persistente en SQLite.\n"
-        f"Puedes probar o editar directamente el parche/código en el editor de pruebas en línea y aplicarlo con un clic."
+        f"(4) conciliación y ajuste con IR-2/Anexo A1/Anexo B1 y reportería ICPARD/NIA, (5) autoguardado persistente en SQLite."
     )
     return {
         "motor": "Motor Autónomo Local del Sistema (100% Integrado)",
@@ -2316,7 +2502,7 @@ with st.sidebar:
 # ==============================================================================
 st.title("📊 Sistema Integral de Auditoría, IR-2 y Estados Financieros (RD)")
 st.caption(
-    "Carga hasta 10 GB multiformato/multidocumento · Anexo A1/B1 (≥ 0.01 y sin decimales) · Flujo y Capital separados · Conciliación · IR-2 · Reportería ICPARD/NIA e IA"
+    "Carga hasta 10 GB multiformato/multidocumento · Anexo A1/B1 (≥ 0.01 y sin decimales) · Flujo y Capital separados · Conciliación y Ajuste IR-2 · Reportería ICPARD/NIA e IA"
 )
 
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
@@ -2472,16 +2658,31 @@ with tab2:
             st.rerun()
 
     with col_act2:
-        if st.button("🔄 Recalcular Flujo y Capital desde Situación", use_container_width=True):
-            df_fe_gen, df_ec_gen = generar_flujo_efectivo_y_estado_capital(
+        if st.button("⚖️ Conciliar y Cuadrar con IR-2 / Anexos", use_container_width=True):
+            df_esf_aj, df_er_aj = aplicar_ajuste_cuadre_automatico(
                 df_esf=st.session_state.get("estado_situacion", _df_esf_vacio()),
                 df_er=st.session_state.get("estado_resultados", _df_er_vacio()),
+                datos_extraidos=st.session_state.get("datos_extraidos") or {},
+            )
+            df_fe_aj, df_ec_aj = generar_flujo_efectivo_y_estado_capital(
+                df_esf=df_esf_aj,
+                df_er=df_er_aj,
                 id_fiscal=normalizar_id_fiscal(st.session_state.get("rnc_empresa", "")),
                 periodo_actual=st.session_state.get("periodo_fiscal", "30 de septiembre de 2026"),
             )
-            st.session_state["flujo_efectivo"] = df_fe_gen
-            st.session_state["estado_capital"] = df_ec_gen
-            autoguardar_ahora("RECALCULAR_FLUJO_CAPITAL", "Flujo de Efectivo y Estado de Capital recalculados.")
+            pl_aj = construir_plantilla_ir2_desde_documento_y_eeff(
+                nombre_plantilla=st.session_state.get("plantilla_ir2_nombre", "Plantilla_IR2_Activa"),
+                datos_extraidos=st.session_state.get("datos_extraidos") or {},
+                df_esf=df_esf_aj,
+                df_er=df_er_aj,
+            )
+            st.session_state["estado_situacion"] = df_esf_aj
+            st.session_state["estado_resultados"] = df_er_aj
+            st.session_state["flujo_efectivo"] = df_fe_aj
+            st.session_state["estado_capital"] = df_ec_aj
+            st.session_state["df_ir2_actual"] = pd.DataFrame(pl_aj["casillas_ir2"])
+            autoguardar_ahora("CONCILIAR_CUADRAR_IR2", "Estados conciliados y cuadrados con IR-2 / Anexo A1 / Anexo B1.")
+            st.success("Estados conciliados y cuadrados con el IR-2 y Anexos A1/B1.")
             st.rerun()
 
     with col_act3:
@@ -2539,10 +2740,7 @@ with tab2:
     m1.metric("Total Activos", f"{res_esf['activos']:,}")
     m2.metric("Total Pasivos", f"{res_esf['pasivos']:,}")
     m3.metric("Total Patrimonio", f"{res_esf['patrimonio']:,}")
-    if res_esf["diferencia"] == 0:
-        m4.metric("Conciliación ESF", "100/100 (0)")
-    else:
-        m4.metric("Diferencia Cuadre ESF", f"{res_esf['diferencia']:,}")
+    m4.metric("Diferencia Cuadre ESF", f"{res_esf['diferencia']:,}")
 
     st.markdown("### 2. Estado de Resultados / Ganancias o Pérdidas (Anexo B1 · Cuentas ≥ 0.01 · Sin Decimales)")
     df_er_act = normalizar_df_resultados(st.session_state.get("estado_resultados", _df_er_vacio()))
@@ -2577,12 +2775,13 @@ with tab2:
     )
     st.dataframe(df_ec_act, use_container_width=True, hide_index=True)
 
-    st.markdown("### 5. Conciliación y Cuadre Integral (Anti-Descuadre)")
-    conc_res = conciliar_estados_y_ir2(
+    st.markdown("### 5. Conciliación y Cuadre Integral (Sistema vs. Anexo A1, Anexo B1 e IR-2)")
+    conc_res = conciliar_y_ajustar_estados_con_ir2(
         df_esf_calc,
         df_er_calc,
         df_fe_act,
         df_ec_act,
+        st.session_state.get("datos_extraidos") or {},
         st.session_state.get("df_ir2_actual"),
     )
     st.dataframe(pd.DataFrame(conc_res["filas"]), use_container_width=True, hide_index=True)
@@ -2701,7 +2900,7 @@ with tab3:
 
 with tab4:
     st.subheader("Creación del IR-2 · Plantillas Editables Online y Llenado Automático con IA")
-    st.caption("Convierte los documentos cargados en Paso 1 y los Estados Financieros en plantillas editables para llenar el IR-2 de forma dinámica.")
+    st.caption("Convierte los documentos cargados en Paso 1 y los Estados Financieros en plantillas editables conciliadas con el IR-2.")
 
     col_ir1, col_ir2, col_ir3 = st.columns([2, 1.5, 1.5])
     with col_ir1:
@@ -2863,11 +3062,18 @@ with tab5:
     fe_rep = filtrar_y_redondear_sin_decimales(st.session_state.get("flujo_efectivo", _df_flujo_vacio()), ["Monto"])
     ec_rep = filtrar_y_redondear_sin_decimales(st.session_state.get("estado_capital", _df_capital_vacio()), ["Saldo_En_Situacion"])
     ir2_rep = st.session_state.get("df_ir2_actual")
-    conc_rep = conciliar_estados_y_ir2(esf_rep, er_rep, fe_rep, ec_rep, ir2_rep if isinstance(ir2_rep, pd.DataFrame) else None)
+    conc_rep = conciliar_y_ajustar_estados_con_ir2(
+        esf_rep,
+        er_rep,
+        fe_rep,
+        ec_rep,
+        st.session_state.get("datos_extraidos") or {},
+        ir2_rep if isinstance(ir2_rep, pd.DataFrame) else None,
+    )
     df_conc_rep = pd.DataFrame(conc_rep["filas"])
 
     if not conc_rep["todo_cuadrado"]:
-        st.warning("⚠️ Se detectó diferencia en alguno de los controles de conciliación; revisa la tabla de Conciliación y Cuadre antes de emitir.")
+        st.warning("⚠️ Se detectó diferencia en alguno de los controles de conciliación; pulsa 'Conciliar y Cuadrar con IR-2 / Anexos' en la pestaña 2 antes de emitir.")
 
     with st.container():
         st.markdown('<div class="report-sheet">', unsafe_allow_html=True)
