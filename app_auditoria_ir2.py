@@ -1,552 +1,1196 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import sqlite3
-import json
+import hashlib
+import importlib
 import io
-import os
-import re
+import json
+import math
+import sqlite3
+import zipfile
 from datetime import datetime
-from pypdf import PdfReader
-from PIL import Image
-import openpyxl
-from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
-from docx import Document
-from docx.shared import Inches, Pt, RGBColor
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.enum.table import WD_TABLE_ALIGNMENT
+from pathlib import Path
+from typing import Any
 
-try:
-    from rapidocr_onnxruntime import RapidOCR
-    ocr_engine = RapidOCR()
-    HAS_OCR = True
-except Exception:
-    HAS_OCR = False
+import pandas as pd
+import requests
+import streamlit as st
 
+# ==============================================================================
+# 1. CONFIGURACIÓN GENERAL Y ESTILO DE ALTA LEGIBILIDAD
+# ==============================================================================
 st.set_page_config(
-    page_title="Sistema Integral de Auditoría y EEFF Auditados (RD)",
+    page_title="Sistema Integral de Auditoría y EEFF Auditados (IR-2 / NIIF / NIA - RD)",
     page_icon="📊",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-DB_PATH = "auditoria_ir2_rd.db"
+DGII_ZIP_URL = "https://dgii.gov.do/app/WebApps/Consultas/RNC/DGII_RNC.zip"
+DB_PATH = Path("data/auditoria_expedientes.db")
+ESTADOS_EXPEDIENTE = ["BORRADOR", "EN_PROCESO", "EN_REVISION", "AUDITADO", "CERRADO"]
 
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("PRAGMA journal_mode=WAL;")
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS auditorias (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            rnc TEXT NOT NULL,
-            razon_social TEXT NOT NULL,
-            periodo TEXT NOT NULL,
-            cpa_nombre TEXT,
-            cpa_exequatur TEXT,
-            cpa_icpard TEXT,
-            estado_normativo TEXT DEFAULT 'Validado NIIF/NIA - Guía CCRD',
-            datos_json TEXT NOT NULL,
-            fecha_creacion TEXT NOT NULL
-        )
-    """)
-    conn.commit()
-    conn.close()
+st.markdown(
+    """
+    <style>
+        .stApp {
+            background-color: #f8f9fa;
+            color: #111827;
+        }
+        section[data-testid="stSidebar"] {
+            background-color: #ffffff;
+            border-right: 1px solid #e5e7eb;
+        }
+        h1, h2, h3, h4, label, p, span, div {
+            color: #111827;
+        }
+        .stTextInput input, .stTextArea textarea, .stSelectbox div[data-baseweb="select"] > div {
+            background-color: #ffffff !important;
+            color: #111827 !important;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-init_db()
 
-CATALOGO_BASE = [
-    {"Seccion": "Activo Corriente", "Codigo": "1101", "Cuenta": "Efectivo y Equivalentes de Efectivo", "Casilla_IR2": "A1-1", "Monto": 0.0},
-    {"Seccion": "Activo Corriente", "Codigo": "1102", "Cuenta": "Cuentas y Documentos por Cobrar Clientes", "Casilla_IR2": "A1-2", "Monto": 0.0},
-    {"Seccion": "Activo Corriente", "Codigo": "1103", "Cuenta": "Inventarios de Mercancías y Suministros", "Casilla_IR2": "A1-3", "Monto": 0.0},
-    {"Seccion": "Activo Corriente", "Codigo": "1104", "Cuenta": "Pagos Anticipados y Créditos Fiscales (ITBIS/ISR)", "Casilla_IR2": "A1-4", "Monto": 0.0},
-    {"Seccion": "Activo No Corriente", "Codigo": "1201", "Cuenta": "Propiedad, Planta y Equipo (Neto de Depreciación)", "Casilla_IR2": "A1-5 / D", "Monto": 0.0},
-    {"Seccion": "Activo No Corriente", "Codigo": "1202", "Cuenta": "Otros Activos No Corrientes e Intangibles", "Casilla_IR2": "A1-6", "Monto": 0.0},
-    {"Seccion": "Pasivo Corriente", "Codigo": "2101", "Cuenta": "Cuentas por Pagar Proveedores Locales y Exterior", "Casilla_IR2": "A1-7", "Monto": 0.0},
-    {"Seccion": "Pasivo Corriente", "Codigo": "2102", "Cuenta": "Retenciones, TSS e Impuestos por Pagar (DGII)", "Casilla_IR2": "A1-8", "Monto": 0.0},
-    {"Seccion": "Pasivo Corriente", "Codigo": "2103", "Cuenta": "Préstamos Bancarios a Corto Plazo", "Casilla_IR2": "A1-9", "Monto": 0.0},
-    {"Seccion": "Pasivo No Corriente", "Codigo": "2201", "Cuenta": "Obligaciones Financieras a Largo Plazo", "Casilla_IR2": "A1-10", "Monto": 0.0},
-    {"Seccion": "Patrimonio", "Codigo": "3101", "Cuenta": "Capital Social Suscrito y Pagado", "Casilla_IR2": "A1-11", "Monto": 0.0},
-    {"Seccion": "Patrimonio", "Codigo": "3102", "Cuenta": "Reserva Legal (Ley 479-08)", "Casilla_IR2": "A1-12", "Monto": 0.0},
-    {"Seccion": "Patrimonio", "Codigo": "3103", "Cuenta": "Resultados Acumulados de Ejercicios Anteriores", "Casilla_IR2": "A1-13", "Monto": 0.0},
-    {"Seccion": "Patrimonio", "Codigo": "3104", "Cuenta": "Resultado Neto del Ejercicio", "Casilla_IR2": "A1-14 / B1", "Monto": 0.0},
-    {"Seccion": "Ingresos", "Codigo": "4101", "Cuenta": "Ingresos Operacionales por Ventas y Servicios", "Casilla_IR2": "B1-1", "Monto": 0.0},
-    {"Seccion": "Ingresos", "Codigo": "4102", "Cuenta": "Otros Ingresos Financieros y Diversos", "Casilla_IR2": "B1-2", "Monto": 0.0},
-    {"Seccion": "Costos y Gastos", "Codigo": "5101", "Cuenta": "Costo de Ventas y Servicios Prestados", "Casilla_IR2": "B1-3", "Monto": 0.0},
-    {"Seccion": "Costos y Gastos", "Codigo": "5201", "Cuenta": "Gastos de Personal, Sueldos y Cargas Sociales (TSS)", "Casilla_IR2": "B1-4", "Monto": 0.0},
-    {"Seccion": "Costos y Gastos", "Codigo": "5202", "Cuenta": "Gastos Generales, Administrativos y Operativos", "Casilla_IR2": "B1-5", "Monto": 0.0},
-    {"Seccion": "Costos y Gastos", "Codigo": "5203", "Cuenta": "Depreciación y Amortización del Período", "Casilla_IR2": "B1-6 / D", "Monto": 0.0},
-    {"Seccion": "Costos y Gastos", "Codigo": "5204", "Cuenta": "Gastos Financieros y Bancarios", "Casilla_IR2": "B1-7", "Monto": 0.0},
-    {"Seccion": "Impuestos", "Codigo": "6101", "Cuenta": "Impuesto Sobre la Renta Liquidado (27% Art. 297 CT)", "Casilla_IR2": "IR2-18", "Monto": 0.0}
-]
+# ==============================================================================
+# 2. SANEAMIENTO, NORMALIZACIÓN FISCAL Y HUELLA SHA-256
+# ==============================================================================
+def normalizar_id_fiscal(valor: Any) -> str:
+    """Devuelve solo dígitos (9 para RNC jurídico, 11 para Cédula o RNC persona física)."""
+    return "".join(ch for ch in str(valor or "") if ch.isdigit())
 
-def extraer_texto_archivo(uploaded_file):
-    nombre = uploaded_file.name.lower()
-    texto = ""
-    if nombre.endswith(".pdf"):
-        reader = PdfReader(uploaded_file)
-        for page in reader.pages:
-            t = page.extract_text()
-            if t:
-                texto += t + "\n"
-        if len(texto.strip()) < 30 and HAS_OCR:
-            uploaded_file.seek(0)
-            st.warning("PDF escaneado detectado. Procesando mediante motor OCR...")
-    elif nombre.endswith((".png", ".jpg", ".jpeg", ".tiff", ".bmp")):
-        if HAS_OCR:
-            img = Image.open(uploaded_file)
-            res, _ = ocr_engine(np.array(img))
-            if res:
-                texto = "\n".join([item[1] for item in res])
-        else:
-            texto = "OCR no disponible en este entorno. Utilice entrada manual o PDF digital."
-    elif nombre.endswith((".xlsx", ".xls")):
-        df_temp = pd.read_excel(uploaded_file)
-        texto = df_temp.to_string()
-    elif nombre.endswith(".csv"):
-        df_temp = pd.read_csv(uploaded_file)
-        texto = df_temp.to_string()
-    else:
-        texto = uploaded_file.read().decode("utf-8", errors="ignore")
-    return texto
 
-def parsear_datos_ir2(texto):
-    df = pd.DataFrame(CATALOGO_BASE)
-    rnc_match = re.search(r"\b(\d{1}-\d{2}-\d{5}-\d{1}|\d{9}|\d{11})\b", texto)
-    rnc_detectado = rnc_match.group(1) if rnc_match else ""
-    
-    patrones = {
-        "1101": r"(?:efectivo|caja y bancos)[^\d\n]{0,30}([\d,]+\.\d{2})",
-        "1102": r"(?:cuentas por cobrar|clientes)[^\d\n]{0,30}([\d,]+\.\d{2})",
-        "1103": r"(?:inventarios|mercancias)[^\d\n]{0,30}([\d,]+\.\d{2})",
-        "1201": r"(?:propiedad, planta|activos fijos)[^\d\n]{0,30}([\d,]+\.\d{2})",
-        "2101": r"(?:cuentas por pagar|proveedores)[^\d\n]{0,30}([\d,]+\.\d{2})",
-        "3101": r"(?:capital suscrito|capital social)[^\d\n]{0,30}([\d,]+\.\d{2})",
-        "4101": r"(?:ingresos operacionales|ventas netas|total ingresos)[^\d\n]{0,30}([\d,]+\.\d{2})",
-        "5101": r"(?:costo de ventas)[^\d\n]{0,30}([\d,]+\.\d{2})",
-        "5201": r"(?:sueldos|gastos de personal)[^\d\n]{0,30}([\d,]+\.\d{2})",
-        "6101": r"(?:impuesto liquidado|impuesto sobre la renta)[^\d\n]{0,30}([\d,]+\.\d{2})"
+def detectar_tipo_persona(id_fiscal: str) -> str:
+    digitos = normalizar_id_fiscal(id_fiscal)
+    if len(digitos) == 11:
+        return "FISICA"
+    if len(digitos) == 9:
+        return "JURIDICA"
+    return "OTRO"
+
+
+def sanear_json(obj: Any) -> Any:
+    """Convierte NaN, Inf, sets, tuplas y tipos complejos en estructuras JSON-seguras."""
+    if isinstance(obj, float):
+        if math.isnan(obj) or math.isinf(obj):
+            return None
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): sanear_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [sanear_json(item) for item in obj]
+    if isinstance(obj, (str, int, bool)) or obj is None:
+        return obj
+    return str(obj)
+
+
+def calcular_hash_contenido(payload: dict[str, Any]) -> str:
+    """Huella SHA-256 canónica para detectar cambios reales y evitar escrituras redundantes."""
+    saneado = sanear_json(payload)
+    canonico = json.dumps(saneado, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    return hashlib.sha256(canonico.encode("utf-8")).hexdigest()
+
+
+# ==============================================================================
+# 3. PADRÓN OFICIAL DGII (CACHÉ CADA 20 MINUTOS + BÚSQUEDA BIDIRECCIONAL)
+# ==============================================================================
+@st.cache_data(ttl=1200, show_spinner="Sincronizando padrón oficial DGII (actualización cada 20 min)...")
+def cargar_padron_dgii() -> pd.DataFrame:
+    """
+    Descarga y parsea la lista oficial de contribuyentes de la DGII.
+    Se actualiza automáticamente cada 20 minutos (1200 segundos).
+    """
+    headers = {"User-Agent": "Mozilla/5.0"}
+    resp = requests.get(DGII_ZIP_URL, headers=headers, timeout=35)
+    resp.raise_for_status()
+
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+        txt_files = [f for f in zf.namelist() if f.upper().endswith(".TXT")]
+        if not txt_files:
+            raise FileNotFoundError("No se encontró el archivo TXT dentro del ZIP de la DGII.")
+
+        with zf.open(txt_files[0]) as f:
+            df = pd.read_csv(
+                f,
+                sep="|",
+                header=None,
+                encoding="latin-1",
+                usecols=[0, 1, 2, 9],
+                names=["rnc", "razon_social", "nombre_comercial", "estado"],
+                dtype=str,
+                on_bad_lines="skip",
+            )
+
+    df["rnc"] = df["rnc"].fillna("").str.strip().str.replace("-", "", regex=False)
+    df["razon_social"] = df["razon_social"].fillna("").str.strip()
+    df["nombre_comercial"] = df["nombre_comercial"].fillna("").str.strip()
+    df["estado"] = df["estado"].fillna("").str.strip()
+    df = df[df["rnc"] != ""].drop_duplicates(subset=["rnc"], keep="first")
+    return df
+
+
+def buscar_dgii_por_rnc(rnc_input: str) -> dict[str, str] | None:
+    limpio = normalizar_id_fiscal(rnc_input)
+    if not limpio:
+        return None
+    df = cargar_padron_dgii()
+    match = df[df["rnc"] == limpio]
+    if match.empty:
+        return None
+    fila = match.iloc[0]
+    return {
+        "rnc": str(fila["rnc"]),
+        "razon_social": str(fila["razon_social"]),
+        "nombre_comercial": str(fila["nombre_comercial"]),
+        "estado": str(fila["estado"]),
     }
-    texto_lower = texto.lower()
-    for cod, pat in patrones.items():
-        m = re.search(pat, texto_lower)
-        if m:
-            val = float(m.group(1).replace(",", ""))
-            df.loc[df["Codigo"] == cod, "Monto"] = val
-    return rnc_detectado, df
 
-def generar_excel_auditoria(meta, df_cuentas):
-    wb = openpyxl.Workbook()
-    ws1 = wb.active
-    ws1.title = "1_Matriz_Vaciado_IR2"
-    
-    header_fill = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
-    header_font = Font(color="FFFFFF", bold=True, size=11)
-    border_thin = Border(
-        left=Side(style="thin"), right=Side(style="thin"),
-        top=Side(style="thin"), bottom=Side(style="thin")
+
+def buscar_dgii_por_nombre(texto: str, limite: int = 30) -> pd.DataFrame:
+    consulta = str(texto or "").strip().upper()
+    if len(consulta) < 3:
+        return pd.DataFrame(columns=["rnc", "razon_social", "nombre_comercial", "estado"])
+    df = cargar_padron_dgii()
+    mask = (
+        df["razon_social"].str.upper().str.contains(consulta, na=False, regex=False)
+        | df["nombre_comercial"].str.upper().str.contains(consulta, na=False, regex=False)
+    )
+    return df[mask].head(limite)
+
+
+# ==============================================================================
+# 4. MOTOR DE BASE DE DATOS SQLITE (MULTI-ENTIDAD, BANCO MULTI-PERÍODO Y LOG)
+# ==============================================================================
+def _get_conn() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+
+def inicializar_bd() -> None:
+    with _get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS entidades (
+                id_fiscal TEXT PRIMARY KEY,
+                tipo_persona TEXT NOT NULL DEFAULT 'JURIDICA',
+                razon_social TEXT NOT NULL DEFAULT '',
+                nombre_comercial TEXT NOT NULL DEFAULT '',
+                estado_dgii TEXT NOT NULL DEFAULT '',
+                notas_generales TEXT NOT NULL DEFAULT '',
+                creado_en TEXT NOT NULL,
+                actualizado_en TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS periodos_expediente (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id_fiscal TEXT NOT NULL,
+                periodo_fiscal TEXT NOT NULL,
+                estado_expediente TEXT NOT NULL DEFAULT 'EN_PROCESO',
+                archivo_origen TEXT NOT NULL DEFAULT '',
+                hash_contenido TEXT NOT NULL DEFAULT '',
+                datos_json TEXT NOT NULL DEFAULT '{}',
+                notas_periodo TEXT NOT NULL DEFAULT '',
+                creado_en TEXT NOT NULL,
+                actualizado_en TEXT NOT NULL,
+                UNIQUE(id_fiscal, periodo_fiscal),
+                FOREIGN KEY (id_fiscal) REFERENCES entidades(id_fiscal) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS bitacora_expediente (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id_fiscal TEXT NOT NULL,
+                periodo_fiscal TEXT NOT NULL,
+                accion TEXT NOT NULL,
+                detalle TEXT NOT NULL DEFAULT '',
+                registrado_en TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_periodos_fiscal
+                ON periodos_expediente(id_fiscal, actualizado_en DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_bitacora_fiscal_periodo
+                ON bitacora_expediente(id_fiscal, periodo_fiscal, id DESC);
+            """
+        )
+
+
+def registrar_entidad_o_actualizar(
+    id_fiscal: str,
+    razon_social: str = "",
+    nombre_comercial: str = "",
+    estado_dgii: str = "",
+    notas_generales: str | None = None,
+) -> str:
+    inicializar_bd()
+    limpio = normalizar_id_fiscal(id_fiscal)
+    if not limpio:
+        return ""
+
+    ahora = datetime.now().isoformat(timespec="seconds")
+    tipo = detectar_tipo_persona(limpio)
+    razon_limpia = (razon_social or "").strip()
+    comercial_limpio = (nombre_comercial or "").strip()
+    estado_limpio = (estado_dgii or "").strip()
+
+    with _get_conn() as conn:
+        existente = conn.execute(
+            "SELECT * FROM entidades WHERE id_fiscal = ?", (limpio,)
+        ).fetchone()
+
+        if existente is None:
+            conn.execute(
+                """
+                INSERT INTO entidades (
+                    id_fiscal, tipo_persona, razon_social, nombre_comercial,
+                    estado_dgii, notas_generales, creado_en, actualizado_en
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    limpio,
+                    tipo,
+                    razon_limpia,
+                    comercial_limpio,
+                    estado_limpio,
+                    (notas_generales or "").strip(),
+                    ahora,
+                    ahora,
+                ),
+            )
+        else:
+            nueva_razon = razon_limpia if razon_limpia else existente["razon_social"]
+            nuevo_comercial = comercial_limpio if comercial_limpio else existente["nombre_comercial"]
+            nuevo_estado = estado_limpio if estado_limpio else existente["estado_dgii"]
+            nuevas_notas = (
+                notas_generales.strip()
+                if notas_generales is not None
+                else existente["notas_generales"]
+            )
+            conn.execute(
+                """
+                UPDATE entidades
+                SET tipo_persona = ?, razon_social = ?, nombre_comercial = ?,
+                    estado_dgii = ?, notas_generales = ?, actualizado_en = ?
+                WHERE id_fiscal = ?
+                """,
+                (
+                    tipo,
+                    nueva_razon,
+                    nuevo_comercial,
+                    nuevo_estado,
+                    nuevas_notas,
+                    ahora,
+                    limpio,
+                ),
+            )
+    return limpio
+
+
+def listar_entidades(filtro: str = "") -> list[dict[str, Any]]:
+    inicializar_bd()
+    termino = f"%{(filtro or '').strip()}%"
+    query = """
+        SELECT
+            e.id_fiscal,
+            e.tipo_persona,
+            e.razon_social,
+            e.nombre_comercial,
+            e.estado_dgii,
+            e.actualizado_en,
+            COUNT(p.id) AS total_periodos,
+            MAX(p.periodo_fiscal) AS ultimo_periodo
+        FROM entidades e
+        LEFT JOIN periodos_expediente p ON p.id_fiscal = e.id_fiscal
+        WHERE (? = '%%' OR e.id_fiscal LIKE ? OR e.razon_social LIKE ? OR e.nombre_comercial LIKE ?)
+        GROUP BY e.id_fiscal
+        ORDER BY e.actualizado_en DESC
+    """
+    with _get_conn() as conn:
+        filas = conn.execute(query, (termino, termino, termino, termino)).fetchall()
+    return [dict(r) for r in filas]
+
+
+def listar_periodos_entidad(id_fiscal: str) -> list[dict[str, Any]]:
+    inicializar_bd()
+    limpio = normalizar_id_fiscal(id_fiscal)
+    if not limpio:
+        return []
+    with _get_conn() as conn:
+        filas = conn.execute(
+            """
+            SELECT
+                id, id_fiscal, periodo_fiscal, estado_expediente,
+                archivo_origen, hash_contenido, notas_periodo,
+                creado_en, actualizado_en
+            FROM periodos_expediente
+            WHERE id_fiscal = ?
+            ORDER BY periodo_fiscal DESC, actualizado_en DESC
+            """,
+            (limpio,),
+        ).fetchall()
+    return [dict(r) for r in filas]
+
+
+def cargar_expediente_periodo(id_fiscal: str, periodo_fiscal: str) -> dict[str, Any] | None:
+    inicializar_bd()
+    limpio = normalizar_id_fiscal(id_fiscal)
+    periodo = (periodo_fiscal or "").strip()
+    if not limpio or not periodo:
+        return None
+    with _get_conn() as conn:
+        fila = conn.execute(
+            """
+            SELECT * FROM periodos_expediente
+            WHERE id_fiscal = ? AND periodo_fiscal = ?
+            """,
+            (limpio, periodo),
+        ).fetchone()
+    if fila is None:
+        return None
+    item = dict(fila)
+    try:
+        item["datos"] = json.loads(item.pop("datos_json") or "{}")
+    except json.JSONDecodeError:
+        item["datos"] = {}
+    return item
+
+
+def eliminar_periodo_expediente(id_fiscal: str, periodo_fiscal: str) -> bool:
+    inicializar_bd()
+    limpio = normalizar_id_fiscal(id_fiscal)
+    periodo = (periodo_fiscal or "").strip()
+    if not limpio or not periodo:
+        return False
+
+    ahora = datetime.now().isoformat(timespec="seconds")
+    with _get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM periodos_expediente WHERE id_fiscal = ? AND periodo_fiscal = ?",
+            (limpio, periodo),
+        )
+        if cur.rowcount > 0:
+            conn.execute(
+                """
+                INSERT INTO bitacora_expediente (
+                    id_fiscal, periodo_fiscal, accion, detalle, registrado_en
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    limpio,
+                    periodo,
+                    "BORRAR_PERIODO",
+                    f"Período '{periodo}' borrado del banco histórico.",
+                    ahora,
+                ),
+            )
+            return True
+    return False
+
+
+def obtener_banco_acumulado_entidad(id_fiscal: str) -> list[dict[str, Any]]:
+    limpio = normalizar_id_fiscal(id_fiscal)
+    if not limpio:
+        return []
+
+    periodos = listar_periodos_entidad(limpio)
+    banco: list[dict[str, Any]] = []
+    for p in periodos:
+        exp = cargar_expediente_periodo(limpio, p["periodo_fiscal"]) or {}
+        datos = exp.get("datos", {})
+        cuadre = datos.get("cuadre_contable", []) or []
+        tot_decl = sum(float(x.get("Saldo_Declarado") or 0.0) for x in cuadre)
+        tot_ajus = sum(float(x.get("Ajuste_Auditoria") or 0.0) for x in cuadre)
+        tot_audit = sum(float(x.get("Saldo_Auditado") or 0.0) for x in cuadre)
+
+        banco.append(
+            {
+                "Periodo": p["periodo_fiscal"],
+                "Estado": p["estado_expediente"],
+                "Archivo_Origen": p["archivo_origen"] or "—",
+                "Total_Declarado": round(tot_decl, 2),
+                "Total_Ajustes": round(tot_ajus, 2),
+                "Total_Auditado": round(tot_audit, 2),
+                "Notas": p["notas_periodo"] or "",
+                "Actualizado_En": p["actualizado_en"],
+            }
+        )
+    return banco
+
+
+def autoguardar_expediente_bd(
+    id_fiscal: str,
+    periodo_fiscal: str,
+    datos_expediente: dict[str, Any],
+    razon_social: str = "",
+    estado_dgii: str = "",
+    estado_expediente: str = "EN_PROCESO",
+    archivo_origen: str = "",
+    notas_periodo: str | None = None,
+    accion_log: str = "AUTOGUARDADO",
+    detalle_log: str = "",
+    ultimo_hash_conocido: str = "",
+) -> dict[str, Any]:
+    inicializar_bd()
+    limpio = registrar_entidad_o_actualizar(
+        id_fiscal=id_fiscal,
+        razon_social=razon_social,
+        estado_dgii=estado_dgii,
+    )
+    periodo = (periodo_fiscal or "").strip() or "31 de diciembre de 2025"
+    ahora = datetime.now().isoformat(timespec="seconds")
+
+    saneado = sanear_json(datos_expediente or {})
+    nuevo_hash = calcular_hash_contenido(saneado)
+
+    if ultimo_hash_conocido and nuevo_hash == ultimo_hash_conocido and accion_log == "AUTOGUARDADO":
+        return {"guardado": False, "hash": nuevo_hash, "timestamp": ahora}
+
+    datos_str = json.dumps(saneado, ensure_ascii=False, allow_nan=False)
+
+    with _get_conn() as conn:
+        existente = conn.execute(
+            """
+            SELECT id, archivo_origen, notas_periodo
+            FROM periodos_expediente
+            WHERE id_fiscal = ? AND periodo_fiscal = ?
+            """,
+            (limpio, periodo),
+        ).fetchone()
+
+        if existente is None:
+            conn.execute(
+                """
+                INSERT INTO periodos_expediente (
+                    id_fiscal, periodo_fiscal, estado_expediente,
+                    archivo_origen, hash_contenido, datos_json, notas_periodo,
+                    creado_en, actualizado_en
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    limpio,
+                    periodo,
+                    estado_expediente,
+                    archivo_origen,
+                    nuevo_hash,
+                    datos_str,
+                    (notas_periodo or "").strip(),
+                    ahora,
+                    ahora,
+                ),
+            )
+        else:
+            nuevo_archivo = archivo_origen if archivo_origen else existente["archivo_origen"]
+            nuevas_notas = (
+                notas_periodo.strip()
+                if notas_periodo is not None
+                else existente["notas_periodo"]
+            )
+            conn.execute(
+                """
+                UPDATE periodos_expediente
+                SET estado_expediente = ?,
+                    archivo_origen = ?,
+                    hash_contenido = ?,
+                    datos_json = ?,
+                    notas_periodo = ?,
+                    actualizado_en = ?
+                WHERE id_fiscal = ? AND periodo_fiscal = ?
+                """,
+                (
+                    estado_expediente,
+                    nuevo_archivo,
+                    nuevo_hash,
+                    datos_str,
+                    nuevas_notas,
+                    ahora,
+                    limpio,
+                    periodo,
+                ),
+            )
+
+        conn.execute(
+            "UPDATE entidades SET actualizado_en = ? WHERE id_fiscal = ?",
+            (ahora, limpio),
+        )
+        conn.execute(
+            """
+            INSERT INTO bitacora_expediente (
+                id_fiscal, periodo_fiscal, accion, detalle, registrado_en
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                limpio,
+                periodo,
+                accion_log,
+                detalle_log or f"Autoguardado {limpio} | {periodo}",
+                ahora,
+            ),
+        )
+
+    return {"guardado": True, "hash": nuevo_hash, "timestamp": ahora}
+
+
+def obtener_bitacora(id_fiscal: str, periodo_fiscal: str = "", limite: int = 35) -> list[dict[str, Any]]:
+    inicializar_bd()
+    limpio = normalizar_id_fiscal(id_fiscal)
+    if not limpio:
+        return []
+    with _get_conn() as conn:
+        if periodo_fiscal:
+            filas = conn.execute(
+                """
+                SELECT * FROM bitacora_expediente
+                WHERE id_fiscal = ? AND periodo_fiscal = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (limpio, periodo_fiscal.strip(), limite),
+            ).fetchall()
+        else:
+            filas = conn.execute(
+                """
+                SELECT * FROM bitacora_expediente
+                WHERE id_fiscal = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (limpio, limite),
+            ).fetchall()
+    return [dict(r) for r in filas]
+
+
+# ==============================================================================
+# 5. PROCESADOR UNIVERSAL DE DOCUMENTOS IR-2 / ANEXOS
+# ==============================================================================
+def _df_cuadre_inicial() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {"Codigo": "100", "Cuenta": "Efectivo y Equivalentes", "Saldo_Declarado": 0.0, "Ajuste_Auditoria": 0.0, "Saldo_Auditado": 0.0},
+            {"Codigo": "120", "Cuenta": "Cuentas por Cobrar Comerciales", "Saldo_Declarado": 0.0, "Ajuste_Auditoria": 0.0, "Saldo_Auditado": 0.0},
+            {"Codigo": "200", "Cuenta": "Cuentas por Pagar y Proveedores", "Saldo_Declarado": 0.0, "Ajuste_Auditoria": 0.0, "Saldo_Auditado": 0.0},
+            {"Codigo": "400", "Cuenta": "Ingresos Operacionales Declarados", "Saldo_Declarado": 0.0, "Ajuste_Auditoria": 0.0, "Saldo_Auditado": 0.0},
+            {"Codigo": "500", "Cuenta": "Costos y Gastos Operativos", "Saldo_Declarado": 0.0, "Ajuste_Auditoria": 0.0, "Saldo_Auditado": 0.0},
+        ]
     )
 
-    ws1["A1"] = "PAPEL DE TRABAJO Y MATRIZ DE CONCILIACIÓN IR-2 (DGII - NIIF)"
-    ws1["A1"].font = Font(bold=True, size=14, color="1B365D")
-    ws1["A2"] = f"Entidad: {meta['razon_social']} | RNC: {meta['rnc']} | Período: {meta['periodo']}"
-    ws1["A3"] = f"Auditor CPA: {meta['cpa_nombre']} | Exequátur: {meta['cpa_exequatur']} | ICPARD: {meta['cpa_icpard']}"
 
-    headers = ["Sección Contable", "Código", "Nombre de la Cuenta", "Referencia IR-2", "Saldo Auditado (RD$)"]
-    for col_idx, h in enumerate(headers, 1):
-        cell = ws1.cell(row=5, column=col_idx, value=h)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center")
-        cell.border = border_thin
+def extraer_datos_archivo(archivo_subido: Any) -> dict[str, Any]:
+    """
+    Ejecuta extractores locales si existen (ej. `extractor_ir2`) y extrae CSV, Excel, TXT
+    o metadatos seguros de PDF/imágenes sin interrumpir el flujo.
+    """
+    nombre = getattr(archivo_subido, "name", "documento_ir2")
+    contenido_bytes = archivo_subido.getvalue()
+    extension = Path(nombre).suffix.lower()
+    sha256_doc = hashlib.sha256(contenido_bytes).hexdigest()
 
-    for idx, row in df_cuentas.iterrows():
-        r = idx + 6
-        ws1.cell(row=r, column=1, value=row["Seccion"]).border = border_thin
-        ws1.cell(row=r, column=2, value=row["Codigo"]).border = border_thin
-        ws1.cell(row=r, column=3, value=row["Cuenta"]).border = border_thin
-        ws1.cell(row=r, column=4, value=row["Casilla_IR2"]).border = border_thin
-        c_val = ws1.cell(row=r, column=5, value=float(row["Monto"]))
-        c_val.number_format = "#,##0.00"
-        c_val.border = border_thin
+    for mod_name in ("extractor_ir2", "parser_ir2", "procesador_documentos"):
+        try:
+            mod = importlib.import_module(mod_name)
+            for fn_name in ("procesar_archivo", "extraer_datos_ir2", "procesar_documento"):
+                if hasattr(mod, fn_name):
+                    res = getattr(mod, fn_name)(archivo_subido)
+                    if isinstance(res, dict):
+                        res.setdefault("archivo_nombre", nombre)
+                        res.setdefault("sha256_archivo", sha256_doc)
+                        return sanear_json(res)
+        except Exception:
+            pass
 
-    ws2 = wb.create_sheet("2_Estados_Financieros_NIIF")
-    ws2["A1"] = meta["razon_social"].upper()
-    ws2["A1"].font = Font(bold=True, size=14)
-    ws2["A2"] = f"RNC: {meta['rnc']} - ESTADOS FINANCIEROS AUDITADOS AL {meta['periodo'].upper()}"
-    ws2["A3"] = "Valores expresados en Pesos Dominicanos (RD$)"
+    registros_tabla: list[dict[str, Any]] = []
+    resumen_texto = ""
 
-    activos = df_cuentas[df_cuentas["Seccion"].str.contains("Activo")]["Monto"].sum()
-    pasivos = df_cuentas[df_cuentas["Seccion"].str.contains("Pasivo")]["Monto"].sum()
-    patrimonio = df_cuentas[df_cuentas["Seccion"] == "Patrimonio"]["Monto"].sum()
-    ingresos = df_cuentas[df_cuentas["Seccion"] == "Ingresos"]["Monto"].sum()
-    costos_gastos = df_cuentas[df_cuentas["Seccion"] == "Costos y Gastos"]["Monto"].sum()
-    isr = df_cuentas[df_cuentas["Seccion"] == "Impuestos"]["Monto"].sum()
-    utilidad_neta = ingresos - costos_gastos - isr
+    if extension in (".csv", ".txt"):
+        try:
+            texto = contenido_bytes.decode("utf-8", errors="replace")
+            if extension == ".csv":
+                df_tmp = pd.read_csv(io.StringIO(texto))
+                registros_tabla = sanear_json(df_tmp.head(200).to_dict(orient="records"))
+            resumen_texto = texto[:2000]
+        except Exception as exc:
+            resumen_texto = f"Lectura parcial ({exc})"
+    elif extension in (".xlsx", ".xls"):
+        try:
+            df_tmp = pd.read_excel(io.BytesIO(contenido_bytes))
+            registros_tabla = sanear_json(df_tmp.head(200).to_dict(orient="records"))
+            resumen_texto = f"Hoja cargada con {len(df_tmp)} filas y {len(df_tmp.columns)} columnas."
+        except Exception as exc:
+            resumen_texto = f"Error leyendo Excel: {exc}"
+    else:
+        resumen_texto = (
+            f"Documento '{nombre}' ({len(contenido_bytes):,} bytes) registrado y vinculado "
+            "al expediente del período fiscal."
+        )
 
-    resumen_rows = [
-        ("RESUMEN EJECUTIVO DE CUADRE AUDITORÍA", ""),
-        ("Total Activos", activos),
-        ("Total Pasivos", pasivos),
-        ("Total Patrimonio", patrimonio),
-        ("Diferencia Ecuación Contable (Activo - Pasivo - Patrimonio)", activos - (pasivos + patrimonio)),
-        ("Total Ingresos Operacionales y Otros", ingresos),
-        ("Total Costos y Gastos Operacionales", costos_gastos),
-        ("Impuesto Sobre la Renta (IR-2)", isr),
-        ("Utilidad / (Pérdida) Neta del Ejercicio", utilidad_neta)
-    ]
-    for i, (label, val) in enumerate(resumen_rows, 5):
-        ws2.cell(row=i, column=1, value=label).font = Font(bold=True)
-        if val != "":
-            c = ws2.cell(row=i, column=2, value=float(val))
-            c.number_format = "#,##0.00"
+    return sanear_json(
+        {
+            "archivo_nombre": nombre,
+            "extension": extension,
+            "tamano_bytes": len(contenido_bytes),
+            "sha256_archivo": sha256_doc,
+            "procesado_en": datetime.now().isoformat(timespec="seconds"),
+            "resumen": resumen_texto,
+            "filas_extraidas": registros_tabla,
+        }
+    )
 
-    for ws in [ws1, ws2]:
-        for col in ws.columns:
-            max_len = max((len(str(cell.value or "")) for cell in col), default=12)
-            ws.column_dimensions[col[0].column_letter].width = min(max_len + 5, 55)
+
+def generar_excel_banco_entidad(id_fiscal: str, razon_social: str) -> bytes:
+    """Genera un archivo .xlsx con todos los períodos acumulados y el detalle del cuadre por período."""
+    limpio = normalizar_id_fiscal(id_fiscal)
+    banco = obtener_banco_acumulado_entidad(limpio)
+    periodos = listar_periodos_entidad(limpio)
 
     output = io.BytesIO()
-    wb.save(output)
-    output.seek(0)
-    return output
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df_banco = pd.DataFrame(banco) if banco else pd.DataFrame(columns=["Periodo", "Estado", "Total_Declarado", "Total_Ajustes", "Total_Auditado"])
+        df_banco.to_excel(writer, sheet_name="Banco_Periodos", index=False)
 
-def generar_word_auditoria(meta, df_cuentas):
-    doc = Document()
-    style = doc.styles["Normal"]
-    style.font.name = "Arial"
-    style.font.size = Pt(10.5)
+        filas_detalle = []
+        for p in periodos:
+            exp = cargar_expediente_periodo(limpio, p["periodo_fiscal"]) or {}
+            cuadre = (exp.get("datos", {}) or {}).get("cuadre_contable", []) or []
+            for fila in cuadre:
+                filas_detalle.append(
+                    {
+                        "RNC_Cedula": limpio,
+                        "Razon_Social": razon_social,
+                        "Periodo": p["periodo_fiscal"],
+                        "Codigo": fila.get("Codigo", ""),
+                        "Cuenta": fila.get("Cuenta", ""),
+                        "Saldo_Declarado": fila.get("Saldo_Declarado", 0.0),
+                        "Ajuste_Auditoria": fila.get("Ajuste_Auditoria", 0.0),
+                        "Saldo_Auditado": fila.get("Saldo_Auditado", 0.0),
+                    }
+                )
+        df_det = pd.DataFrame(filas_detalle) if filas_detalle else pd.DataFrame(columns=["RNC_Cedula", "Periodo", "Cuenta", "Saldo_Declarado", "Ajuste_Auditoria", "Saldo_Auditado"])
+        df_det.to_excel(writer, sheet_name="Detalle_Cuentas", index=False)
 
-    # Portada
-    p_title = doc.add_paragraph()
-    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r_emp = p_title.add_run(f"\n\n{meta['razon_social'].upper()}\n")
-    r_emp.bold = True
-    r_emp.font.size = Pt(16)
-    r_emp.font.color.rgb = RGBColor(27, 54, 93)
+    return output.getvalue()
 
-    r_rnc = p_title.add_run(f"RNC: {meta['rnc']}\n\n\n")
-    r_rnc.bold = True
-    r_rnc.font.size = Pt(12)
 
-    r_doc = p_title.add_run("INFORME DE LOS AUDITORES INDEPENDIENTES\nY ESTADOS FINANCIEROS AUDITADOS\n\n")
-    r_doc.bold = True
-    r_doc.font.size = Pt(15)
+# ==============================================================================
+# 6. GESTIÓN DE ESTADO Y AUTOGUARDADO EN CADA CLIC / TAB / MOVIMIENTO
+# ==============================================================================
+def inicializar_estado() -> None:
+    inicializar_bd()
+    defaults: dict[str, Any] = {
+        "rnc_empresa": "",
+        "razon_social_empresa": "",
+        "estado_dgii": "",
+        "periodo_fiscal": "31 de diciembre de 2025",
+        "estado_expediente": "EN_PROCESO",
+        "cpa_nombre": "Lic. Pedro Aníbal Baldera Rondón",
+        "cpa_exequatur": "",
+        "cpa_icpard": "",
+        "notas_expediente": "",
+        "archivo_origen_actual": "",
+        "datos_extraidos": {},
+        "df_cuadre": _df_cuadre_inicial(),
+        "ultimo_hash_guardado": "",
+        "ultimo_timestamp_guardado": "",
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
 
-    r_per = p_title.add_run(f"Período terminado al {meta['periodo']}\n(Expresado en Pesos Dominicanos - RD$)\n\n\n\n")
-    r_per.font.size = Pt(11)
 
-    r_cpa = p_title.add_run(
-        f"Auditado por: {meta['cpa_nombre']}\n"
-        f"Contador Público Autorizado (CPA) | Exequátur No. {meta['cpa_exequatur']}\n"
-        f"Registro ICPARD No. {meta['cpa_icpard']}\n"
-        f"República Dominicana"
+def _construir_payload() -> dict[str, Any]:
+    df_c = st.session_state.get("df_cuadre")
+    cuadre_records = sanear_json(df_c.to_dict(orient="records")) if isinstance(df_c, pd.DataFrame) else []
+    return {
+        "rnc": normalizar_id_fiscal(st.session_state.get("rnc_empresa", "")),
+        "razon_social": st.session_state.get("razon_social_empresa", ""),
+        "estado_dgii": st.session_state.get("estado_dgii", ""),
+        "periodo_fiscal": st.session_state.get("periodo_fiscal", ""),
+        "estado_expediente": st.session_state.get("estado_expediente", "EN_PROCESO"),
+        "cpa_nombre": st.session_state.get("cpa_nombre", ""),
+        "cpa_exequatur": st.session_state.get("cpa_exequatur", ""),
+        "cpa_icpard": st.session_state.get("cpa_icpard", ""),
+        "notas_expediente": st.session_state.get("notas_expediente", ""),
+        "archivo_origen": st.session_state.get("archivo_origen_actual", ""),
+        "datos_extraidos": st.session_state.get("datos_extraidos", {}),
+        "cuadre_contable": cuadre_records,
+    }
+
+
+def autoguardar_ahora(accion_log: str = "AUTOGUARDADO", detalle_log: str = "") -> None:
+    limpio = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
+    periodo = (st.session_state.get("periodo_fiscal", "") or "").strip()
+    if len(limpio) not in (9, 11) or not periodo:
+        return
+
+    payload = _construir_payload()
+    res = autoguardar_expediente_bd(
+        id_fiscal=limpio,
+        periodo_fiscal=periodo,
+        datos_expediente=payload,
+        razon_social=st.session_state.get("razon_social_empresa", ""),
+        estado_dgii=st.session_state.get("estado_dgii", ""),
+        estado_expediente=st.session_state.get("estado_expediente", "EN_PROCESO"),
+        archivo_origen=st.session_state.get("archivo_origen_actual", ""),
+        notas_periodo=st.session_state.get("notas_expediente", ""),
+        accion_log=accion_log,
+        detalle_log=detalle_log,
+        ultimo_hash_conocido=st.session_state.get("ultimo_hash_guardado", ""),
     )
-    r_cpa.bold = True
-    doc.add_page_break()
+    st.session_state["ultimo_hash_guardado"] = res["hash"]
+    if res.get("guardado"):
+        st.session_state["ultimo_timestamp_guardado"] = res["timestamp"]
 
-    # Informe del Auditor Independiente (NIA 700)
-    h1 = doc.add_heading("INFORME DE LOS AUDITORES INDEPENDIENTES", level=1)
-    h1.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-    doc.add_paragraph(f"A los Accionistas y al Consejo de Administración de:\n{meta['razon_social']}\nRNC: {meta['rnc']}")
+def on_cambio_campo_o_tab() -> None:
+    """Disparado en cada salida de campo con Tab, clic fuera o cambio de selección."""
+    autoguardar_ahora(accion_log="CAMBIO_CLIC_TAB", detalle_log="Guardado automático en cambio de foco/campo.")
 
-    doc.add_heading("Opinión", level=2)
-    doc.add_paragraph(
-        f"Hemos auditado los estados financieros adjuntos de {meta['razon_social']} (en adelante 'la Entidad'), "
-        f"que comprenden el estado de situación financiera al {meta['periodo']}, el estado de resultados integral, "
-        f"el estado de cambios en el patrimonio y el estado de flujos de efectivo correspondientes al ejercicio "
-        f"terminado en dicha fecha, así como las notas explicativas que incluyen un resumen de las políticas contables significativas.\n\n"
-        f"En nuestra opinión, los estados financieros adjuntos presentan razonablemente, en todos los aspectos materiales, "
-        f"la situación financiera de {meta['razon_social']} al {meta['periodo']}, así como sus resultados y flujos de efectivo "
-        f"correspondientes al ejercicio terminado en esa fecha, de conformidad con las Normas Internacionales de Información "
-        f"Financiera (NIIF para las PYMES) adoptadas por el Instituto de Contadores Públicos Autorizados de la República Dominicana (ICPARD) "
-        f"y conciliados con la Declaración Jurada de Impuesto Sobre la Renta (Formulario IR-2) ante la Dirección General de Impuestos Internos (DGII)."
+
+def cargar_entidad_y_periodo(id_fiscal: str, periodo_fiscal: str | None = None) -> None:
+    limpio = normalizar_id_fiscal(id_fiscal)
+    if not limpio:
+        return
+
+    periodos = listar_periodos_entidad(limpio)
+    periodo_objetivo = (
+        (periodo_fiscal or "").strip()
+        or (periodos[0]["periodo_fiscal"] if periodos else st.session_state.get("periodo_fiscal", "31 de diciembre de 2025"))
     )
 
-    doc.add_heading("Fundamento de la Opinión", level=2)
-    doc.add_paragraph(
-        "Hemos llevado a cabo nuestra auditoría de conformidad con las Normas Internacionales de Auditoría (NIA) y los estándares "
-        "de control de calidad vigentes en la República Dominicana. Nuestras responsabilidades de acuerdo con dichas normas se describen "
-        "más adelante en la sección Responsabilidades del Auditor en relación con la Auditoría de los Estados Financieros. "
-        "Somos independientes de la Entidad de conformidad con el Código de Ética para Profesionales de la Contabilidad del IESBA "
-        "y los requerimientos éticos del ICPARD, y hemos cumplido las demás responsabilidades de ética de conformidad con dichos requerimientos. "
-        "Consideramos que la evidencia de auditoría que hemos obtenido proporciona una base suficiente y adecuada para nuestra opinión."
-    )
+    st.session_state["rnc_empresa"] = limpio
+    st.session_state["periodo_fiscal"] = periodo_objetivo
 
-    doc.add_heading("Responsabilidades de la Administración y del Auditor", level=2)
-    doc.add_paragraph(
-        "La Administración es responsable de la preparación y presentación fiel de los estados financieros adjuntos de conformidad con las NIIF, "
-        "así como del control interno necesario para permitir la preparación de estados financieros libres de incorrección material, debida a fraude o error. "
-        "Nuestros objetivos como auditores son obtener una seguridad razonable de que los estados financieros en su conjunto están libres de incorrección material "
-        "y emitir un informe de auditoría que contiene nuestra opinión."
-    )
+    exp = cargar_expediente_periodo(limpio, periodo_objetivo)
+    if exp is not None:
+        datos = exp.get("datos", {})
+        st.session_state["razon_social_empresa"] = datos.get("razon_social", "") or st.session_state.get("razon_social_empresa", "")
+        st.session_state["estado_dgii"] = datos.get("estado_dgii", "") or st.session_state.get("estado_dgii", "")
+        st.session_state["estado_expediente"] = exp.get("estado_expediente", "EN_PROCESO")
+        st.session_state["cpa_nombre"] = datos.get("cpa_nombre", st.session_state.get("cpa_nombre", ""))
+        st.session_state["cpa_exequatur"] = datos.get("cpa_exequatur", "")
+        st.session_state["cpa_icpard"] = datos.get("cpa_icpard", "")
+        st.session_state["notas_expediente"] = exp.get("notas_periodo", "")
+        st.session_state["archivo_origen_actual"] = exp.get("archivo_origen", "")
+        st.session_state["datos_extraidos"] = datos.get("datos_extraidos", {})
+        cuadre = datos.get("cuadre_contable", [])
+        st.session_state["df_cuadre"] = pd.DataFrame(cuadre) if cuadre else _df_cuadre_inicial()
+        st.session_state["ultimo_hash_guardado"] = exp.get("hash_contenido", "")
+        st.session_state["ultimo_timestamp_guardado"] = exp.get("actualizado_en", "")
+    else:
+        st.session_state["estado_expediente"] = "EN_PROCESO"
+        st.session_state["notas_expediente"] = ""
+        st.session_state["archivo_origen_actual"] = ""
+        st.session_state["datos_extraidos"] = {}
+        st.session_state["df_cuadre"] = _df_cuadre_inicial()
+        st.session_state["ultimo_hash_guardado"] = ""
 
-    p_firma = doc.add_paragraph()
-    p_firma.add_run(
-        f"\n\n_________________________________________________\n"
-        f"{meta['cpa_nombre']}\n"
-        f"Contador Público Autorizado (CPA)\n"
-        f"Exequátur No.: {meta['cpa_exequatur']}\n"
-        f"Registro ICPARD No.: {meta['cpa_icpard']}\n"
-        f"Santo Domingo, República Dominicana | Fecha: {datetime.now().strftime('%d/%m/%Y')}\n"
-        f"[ESPACIO RESERVADO PARA SELLO PROFESIONAL]"
-    ).bold = True
-    doc.add_page_break()
 
-    # Estados Financieros
-    def agregar_tabla_estado(titulo, secciones):
-        doc.add_heading(titulo, level=2)
-        sub_df = df_cuentas[df_cuentas["Seccion"].isin(secciones)]
-        table = doc.add_table(rows=1, cols=4)
-        table.style = "Table Grid"
-        table.alignment = WD_TABLE_ALIGNMENT.CENTER
-        hdr = table.rows[0].cells
-        hdr[0].text = "Código"
-        hdr[1].text = "Descripción de la Cuenta"
-        hdr[2].text = "Ref. IR-2"
-        hdr[3].text = "Monto (RD$)"
-        for cell in hdr:
-            for p in cell.paragraphs:
-                p.runs[0].bold = True
+def on_validar_rnc() -> None:
+    """Valida RNC/Cédula contra padrón DGII y completa Razón Social automáticamente."""
+    limpio = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
+    st.session_state["rnc_empresa"] = limpio
+    if not limpio:
+        return
 
-        total = 0.0
-        for _, r in sub_df.iterrows():
-            row_cells = table.add_row().cells
-            row_cells[0].text = str(r["Codigo"])
-            row_cells[1].text = str(r["Cuenta"])
-            row_cells[2].text = str(r["Casilla_IR2"])
-            val = float(r["Monto"])
-            total += val
-            row_cells[3].text = f"{val:,.2f}"
-            row_cells[3].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    periodos_previos = listar_periodos_entidad(limpio)
+    if periodos_previos:
+        cargar_entidad_y_periodo(limpio, periodos_previos[0]["periodo_fiscal"])
 
-        row_tot = table.add_row().cells
-        row_tot[1].text = f"TOTAL {titulo.upper()}"
-        row_tot[1].paragraphs[0].runs[0].bold = True
-        row_tot[3].text = f"{total:,.2f}"
-        row_tot[3].paragraphs[0].runs[0].bold = True
-        row_tot[3].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        doc.add_paragraph("")
+    try:
+        info_dgii = buscar_dgii_por_rnc(limpio)
+        if info_dgii:
+            st.session_state["razon_social_empresa"] = info_dgii["razon_social"]
+            st.session_state["estado_dgii"] = info_dgii["estado"]
+            registrar_entidad_o_actualizar(
+                id_fiscal=limpio,
+                razon_social=info_dgii["razon_social"],
+                nombre_comercial=info_dgii["nombre_comercial"],
+                estado_dgii=info_dgii["estado"],
+            )
+            autoguardar_ahora("VALIDAR_DGII", f"RNC {limpio} validado ({info_dgii['estado']})")
+        else:
+            st.session_state["estado_dgii"] = "NO_ENCONTRADO"
+    except Exception as exc:
+        st.session_state["estado_dgii"] = f"ERROR_DGII: {exc}"
 
-    doc.add_heading(f"{meta['razon_social'].upper()} - ESTADOS FINANCIEROS AUDITADOS", level=1)
-    agregar_tabla_estado("1. Estado de Situación Financiera - Activos", ["Activo Corriente", "Activo No Corriente"])
-    agregar_tabla_estado("1. Estado de Situación Financiera - Pasivos y Patrimonio", ["Pasivo Corriente", "Pasivo No Corriente", "Patrimonio"])
-    doc.add_page_break()
 
-    agregar_tabla_estado("2. Estado de Resultados Integral", ["Ingresos", "Costos y Gastos", "Impuestos"])
-    agregar_tabla_estado("3. Estado de Cambios en el Patrimonio", ["Patrimonio"])
+def on_seleccionar_coincidencia_dgii() -> None:
+    """Completa RNC y Razón Social al elegir de la lista oficial DGII por nombre."""
+    seleccion = st.session_state.get("selector_coincidencia_dgii", "")
+    if " | " in seleccion:
+        rnc_sel, razon_sel = seleccion.split(" | ", 1)
+        limpio = normalizar_id_fiscal(rnc_sel)
+        cargar_entidad_y_periodo(limpio, st.session_state.get("periodo_fiscal"))
+        st.session_state["rnc_empresa"] = limpio
+        st.session_state["razon_social_empresa"] = razon_sel.strip()
+        st.session_state["estado_dgii"] = "ACTIVO"
+        autoguardar_ahora("SELECCION_DGII", f"Seleccionado {limpio} - {razon_sel.strip()}")
 
-    # Estado de Flujos de Efectivo (Indirecto)
-    doc.add_heading("4. Estado de Flujos de Efectivo (Método Indirecto)", level=2)
-    ing = df_cuentas[df_cuentas["Seccion"] == "Ingresos"]["Monto"].sum()
-    cg = df_cuentas[df_cuentas["Seccion"] == "Costos y Gastos"]["Monto"].sum()
-    isr = df_cuentas[df_cuentas["Seccion"] == "Impuestos"]["Monto"].sum()
-    uneta = ing - cg - isr
-    dep = df_cuentas[df_cuentas["Codigo"] == "5203"]["Monto"].sum()
-    ef_final = df_cuentas[df_cuentas["Codigo"] == "1101"]["Monto"].sum()
 
-    t_fe = doc.add_table(rows=1, cols=2)
-    t_fe.style = "Table Grid"
-    t_fe.rows[0].cells[0].text = "Concepto de Flujo de Efectivo"
-    t_fe.rows[0].cells[1].text = "Monto (RD$)"
-    filas_fe = [
-        ("Utilidad Neta del Ejercicio", uneta),
-        ("(+) Partidas que no requieren efectivo: Depreciación y Amortización", dep),
-        ("Flujo Neto de Efectivo en Actividades de Operación", uneta + dep),
-        ("Efectivo y Equivalentes de Efectivo al Cierre del Período", ef_final)
-    ]
-    for desc, m in filas_fe:
-        rc = t_fe.add_row().cells
-        rc[0].text = desc
-        rc[1].text = f"{m:,.2f}"
-        rc[1].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
-
-    doc.add_page_break()
-
-    # Notas a los Estados Financieros
-    doc.add_heading("5. NOTAS A LOS ESTADOS FINANCIEROS AUDITADOS", level=1)
-    notas = [
-        ("Nota 1. Constitución y Objeto Social", f"{meta['razon_social']}, identificada con el Registro Nacional de Contribuyentes (RNC) No. {meta['rnc']}, es una sociedad constituida y operando bajo las leyes de la República Dominicana (Ley General de Sociedades Comerciales No. 479-08 y sus modificaciones)."),
-        ("Nota 2. Bases de Preparación y Políticas Contables", "Los estados financieros han sido preparados sobre la base del costo histórico y de acuerdo con las Normas Internacionales de Información Financiera (NIIF para las PYMES). La moneda funcional y de presentación es el Peso Dominicano (RD$)."),
-        ("Nota 3. Conciliación Fiscal (Formulario IR-2 DGII)", f"De acuerdo con el Código Tributario de la República Dominicana (Ley 11-92), la tasa vigente del Impuesto Sobre la Renta (ISR) para personas jurídicas es del 27% sobre la renta neta imponible declarada en el Formulario IR-2 correspondiente al período {meta['periodo']}."),
-        ("Nota 4. Reserva Legal", "Conforme al Artículo 47 de la Ley No. 479-08, las sociedades comerciales deben destinar anualmente al menos el cinco por ciento (5%) de sus beneficios líquidos para la formación de un fondo de reserva legal hasta alcanzar el diez por ciento (10%) del capital social.")
-    ]
-    for tit_n, cuerpo_n in notas:
-        doc.add_heading(tit_n, level=2)
-        doc.add_paragraph(cuerpo_n)
-
-    # Bloque Final de Firma y Sello
-    p_end = doc.add_paragraph()
-    p_end.add_run(
-        f"\n\nCERTIFICACIÓN FINAL Y APROBACIÓN:\n\n"
-        f"____________________________________          ____________________________________\n"
-        f"Preparado y Auditado por:                     Aprobado por la Gerencia:\n"
-        f"{meta['cpa_nombre']}                          Representante Legal - {meta['razon_social']}\n"
-        f"CPA | Exequátur: {meta['cpa_exequatur']} | ICPARD: {meta['cpa_icpard']}      RNC: {meta['rnc']}\n"
-        f"[FIRMA Y SELLO DEL AUDITOR]                   [FIRMA Y SELLO DE LA EMPRESA]"
-    ).bold = True
-
-    out_doc = io.BytesIO()
-    doc.save(out_doc)
-    out_doc.seek(0)
-    return out_doc
-
-# --- INTERFAZ DE USUARIO STREAMLIT ---
-st.title("📊 Sistema Integral de Auditoría y Estados Financieros (NIIF / NIA - RD)")
-st.markdown("Procesamiento inteligente de **IR-2 (PDF, Imagen OCR, Excel, CSV)**, validación de datos, edición interactiva en línea y generación de reportería auditada lista para firma y sello.")
+# ==============================================================================
+# 7. BARRA LATERAL: ENTIDAD, BÚSQUEDA BIDIRECCIONAL DGII, PERÍODOS Y CPA
+# ==============================================================================
+inicializar_estado()
 
 with st.sidebar:
     st.header("🏢 Datos de la Entidad y CPA")
-    rnc_in = st.text_input("RNC de la Empresa (DGII)", value=st.session_state.get("rnc", ""))
-    if st.button("🔍 Validar Estructura RNC / DGII"):
-        rnc_limpio = re.sub(r"\D", "", rnc_in)
-        if len(rnc_limpio) in [9, 11]:
-            st.success(f"RNC válido estructuralmente ({len(rnc_limpio)} dígitos). Listo para verificación en Oficina Virtual DGII.")
-        else:
-            st.error("RNC inválido. Debe contener 9 dígitos (Persona Jurídica) o 11 dígitos (Persona Física).")
-    
-    razon_in = st.text_input("Razón Social (Según Registro DGII)", value=st.session_state.get("razon_social", ""))
-    periodo_in = st.text_input("Período Fiscal Auditado", value=st.session_state.get("periodo", "31 de diciembre de 2025"))
-    
-    st.divider()
-    st.subheader("✒️ Credenciales del Auditor CPA")
-    cpa_nombre = st.text_input("Nombre del Contador / Firma Auditora", value="Lic. Pedro Aníbal Baldera Rondón")
-    cpa_exequatur = st.text_input("Número de Exequátur", value="")
-    cpa_icpard = st.text_input("Código Registro ICPARD", value="")
 
-tab1, tab2, tab3 = st.tabs(["1️⃣ Cargar y Procesar Documento", "2️⃣ Edición en Línea y Cuadre Contable", "3️⃣ Reportería Auditada e Historial BD"])
+    entidades_guardadas = listar_entidades()
+    if entidades_guardadas:
+        opciones_clientes = ["-- Escribir RNC/Cédula o buscar por nombre --"] + [
+            f"{e['id_fiscal']} | {e['razon_social'] or 'Sin razón social'} ({e['total_periodos']} per.)"
+            for e in entidades_guardadas
+        ]
+        elegido_cliente = st.selectbox(
+            "Clientes / Expedientes en BD",
+            options=opciones_clientes,
+            key="sb_selector_cliente_bd",
+        )
+        if elegido_cliente != "-- Escribir RNC/Cédula o buscar por nombre --":
+            rnc_bd = elegido_cliente.split(" | ", 1)[0].strip()
+            if rnc_bd != normalizar_id_fiscal(st.session_state.get("rnc_empresa", "")):
+                autoguardar_ahora("CAMBIO_CLIENTE", f"Guardado previo antes de abrir {rnc_bd}")
+                cargar_entidad_y_periodo(rnc_bd)
+                st.rerun()
+
+    st.text_input(
+        "RNC de la Empresa / Cédula (DGII)",
+        key="rnc_empresa",
+        placeholder="Ej: 131224385",
+        on_change=on_validar_rnc,
+    )
+
+    col_v1, col_v2 = st.columns([3, 1])
+    with col_v1:
+        if st.button("🔍 Validar RNC / DGII", use_container_width=True):
+            on_validar_rnc()
+    with col_v2:
+        if st.button("🔄", help="Forzar actualización padrón DGII (automático cada 20 min)"):
+            cargar_padron_dgii.clear()
+            on_validar_rnc()
+            st.toast("Padrón oficial DGII sincronizado.")
+
+    rnc_digitos = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
+    estado_dgii_actual = st.session_state.get("estado_dgii", "")
+    if rnc_digitos:
+        if len(rnc_digitos) in (9, 11):
+            tipo_label = "Persona Jurídica (9 dígitos)" if len(rnc_digitos) == 9 else "Persona Física / Cédula (11 dígitos)"
+            if estado_dgii_actual == "NO_ENCONTRADO":
+                st.warning(f"{tipo_label}: no figura en el padrón público DGII.")
+            elif estado_dgii_actual.startswith("ERROR_DGII"):
+                st.warning(f"{tipo_label}: {estado_dgii_actual}")
+            elif estado_dgii_actual:
+                st.success(f"DGII Verificado ({tipo_label}) · Estado: **{estado_dgii_actual}**")
+            else:
+                st.info(f"{tipo_label} válida. Pulsa Validar o Enter para completar Razón Social.")
+        else:
+            st.error("El RNC debe tener 9 dígitos o la Cédula 11 dígitos.")
+
+    razon_actual = st.text_input(
+        "Razón Social (Según Registro DGII)",
+        key="razon_social_empresa",
+        placeholder="Escribe el nombre para buscar en DGII...",
+        on_change=on_cambio_campo_o_tab,
+    )
+
+    if len((razon_actual or "").strip()) >= 3:
+        try:
+            coincidencias = buscar_dgii_por_nombre(razon_actual)
+            if not coincidencias.empty:
+                ya_exacto = (
+                    len(coincidencias) == 1
+                    and coincidencias.iloc[0]["rnc"] == rnc_digitos
+                    and coincidencias.iloc[0]["razon_social"].upper() == razon_actual.strip().upper()
+                )
+                if not ya_exacto:
+                    opciones_dgii = ["-- Seleccionar de lista oficial DGII --"] + [
+                        f"{row['rnc']} | {row['razon_social']}"
+                        for _, row in coincidencias.iterrows()
+                    ]
+                    st.selectbox(
+                        f"Coincidencias DGII ({len(coincidencias)}):",
+                        options=opciones_dgii,
+                        key="selector_coincidencia_dgii",
+                        on_change=on_seleccionar_coincidencia_dgii,
+                    )
+        except Exception as exc:
+            st.caption(f"Búsqueda por nombre temporalmente no disponible: {exc}")
+
+    st.text_input(
+        "Período Fiscal Auditado",
+        key="periodo_fiscal",
+        placeholder="Ej: 31 de diciembre de 2025",
+        on_change=on_cambio_campo_o_tab,
+    )
+
+    if len(rnc_digitos) in (9, 11):
+        periodos_ent = listar_periodos_entidad(rnc_digitos)
+        lista_per = [p["periodo_fiscal"] for p in periodos_ent]
+        per_actual = st.session_state.get("periodo_fiscal", "31 de diciembre de 2025")
+        if per_actual and per_actual not in lista_per:
+            lista_per = [per_actual] + lista_per
+        if lista_per:
+            per_elegido = st.selectbox(
+                "Períodos guardados del cliente",
+                options=lista_per,
+                index=lista_per.index(per_actual) if per_actual in lista_per else 0,
+                key="sb_selector_periodo_entidad",
+            )
+            if per_elegido != per_actual:
+                autoguardar_ahora("CAMBIO_PERIODO", f"Guardado previo antes de abrir {per_elegido}")
+                cargar_entidad_y_periodo(rnc_digitos, per_elegido)
+                st.rerun()
+
+        st.selectbox(
+            "Estado del Expediente",
+            options=ESTADOS_EXPEDIENTE,
+            key="estado_expediente",
+            on_change=on_cambio_campo_o_tab,
+        )
+
+    st.markdown("### ✒️ Credenciales del Auditor CPA")
+    st.text_input("Nombre del Contador / Firma Auditora", key="cpa_nombre", on_change=on_cambio_campo_o_tab)
+    st.text_input("Número de Exequátur", key="cpa_exequatur", on_change=on_cambio_campo_o_tab)
+    st.text_input("Código Registro ICPARD", key="cpa_icpard", on_change=on_cambio_campo_o_tab)
+
+    if st.session_state.get("ultimo_timestamp_guardado"):
+        st.caption(f"✅ Autoguardado activo · {st.session_state['ultimo_timestamp_guardado']}")
+
+
+# ==============================================================================
+# 8. CUERPO PRINCIPAL: OPERACIÓN IR-2, CUADRE, BANCO MULTI-PERÍODO Y BITÁCORA
+# ==============================================================================
+st.title("📊 Sistema Integral de Auditoría y Estados Financieros (NIIF / NIA - RD)")
+st.caption(
+    "Autoguardado en cada clic/Tab · Padrón DGII cada 20 min · Banco multi-período por empresa o persona física"
+)
+
+tab1, tab2, tab3, tab4 = st.tabs(
+    [
+        "1️⃣ Cargar y Procesar IR-2",
+        "2️⃣ Edición en Línea y Cuadre Contable",
+        "3️⃣ Banco Histórico Multi-Período",
+        "4️⃣ Clientes en BD y Bitácora",
+    ]
+)
 
 with tab1:
     st.subheader("Carga Universal de Documentos (IR-2, Balanzas, Anexos)")
-    archivo = st.file_uploader(
-        "Arrastra o selecciona el IR-2 en cualquier formato (PDF, Imagen JPG/PNG, Excel, CSV, TXT)",
-        type=["pdf", "png", "jpg", "jpeg", "xlsx", "xls", "csv", "txt"]
+    archivo_subido = st.file_uploader(
+        "Arrastra o selecciona el IR-2 o documento contable (PDF, Imagen JPG/PNG, Excel, CSV, TXT)",
+        type=["pdf", "png", "jpg", "jpeg", "xlsx", "xls", "csv", "txt"],
     )
-    if archivo is not None:
-        if st.button("⚡ Procesar y Extraer Datos Ahora", type="primary"):
-            texto_extraido = extraer_texto_archivo(archivo)
-            rnc_det, df_parsed = parsear_datos_ir2(texto_extraido)
-            if rnc_det and not rnc_in:
-                st.session_state["rnc"] = rnc_det
-            st.session_state["df_cuentas"] = df_parsed
-            st.session_state["texto_crudo"] = texto_extraido
-            st.success("Documento procesado correctamente. Dirígete a la pestaña '2️⃣ Edición en Línea y Cuadre Contable' para revisar, editar, agregar o eliminar partidas.")
-            with st.expander("Ver texto extraído del documento"):
-                st.text_area("Contenido OCR / Texto", texto_extraido, height=200)
+
+    if st.button("⚡ Procesar y Extraer Datos Ahora", type="primary"):
+        if archivo_subido is None:
+            st.warning("Selecciona primero un archivo para procesar.")
+        elif len(normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))) not in (9, 11):
+            st.warning("Ingresa un RNC (9 dígitos) o Cédula/RNC (11 dígitos) válido en la barra lateral.")
+        else:
+            extraido = extraer_datos_archivo(archivo_subido)
+            st.session_state["datos_extraidos"] = extraido
+            st.session_state["archivo_origen_actual"] = archivo_subido.name
+            autoguardar_ahora(
+                accion_log="CARGA_DOCUMENTO",
+                detalle_log=f"Archivo '{archivo_subido.name}' procesado y guardado.",
+            )
+            st.success(f"Documento '{archivo_subido.name}' procesado y autoguardado en el expediente.")
+
+    if st.session_state.get("datos_extraidos"):
+        st.markdown("#### 📄 Datos Extraídos del Período Actual")
+        st.json(st.session_state["datos_extraidos"])
 
 with tab2:
-    st.subheader("Editor Interactivo de Partidas Contables (Agregar, Modificar, Borrar)")
-    if "df_cuentas" not in st.session_state:
-        st.session_state["df_cuentas"] = pd.DataFrame(CATALOGO_BASE)
+    st.subheader("Edición en Línea y Cuadre Contable (Autoguardado en Cada Cambio)")
+    st.text_area(
+        "Notas y observaciones de auditoría del período",
+        key="notas_expediente",
+        height=85,
+        on_change=on_cambio_campo_o_tab,
+    )
+
+    df_actual = st.session_state.get("df_cuadre")
+    if not isinstance(df_actual, pd.DataFrame) or df_actual.empty:
+        df_actual = _df_cuadre_inicial()
 
     df_editado = st.data_editor(
-        st.session_state["df_cuentas"],
-        num_rows="dynamic",
+        df_actual,
         use_container_width=True,
-        column_config={
-            "Seccion": st.column_config.SelectboxColumn(
-                "Sección Contable",
-                options=["Activo Corriente", "Activo No Corriente", "Pasivo Corriente", "Pasivo No Corriente", "Patrimonio", "Ingresos", "Costos y Gastos", "Impuestos"],
-                required=True
-            ),
-            "Monto": st.column_config.NumberColumn("Monto (RD$)", format="%.2f", required=True)
-        }
+        num_rows="dynamic",
+        key="editor_cuadre_contable",
     )
-    st.session_state["df_cuentas"] = df_editado
 
-    # KPIs de Cuadre en tiempo real
-    act = df_editado[df_editado["Seccion"].str.contains("Activo", na=False)]["Monto"].sum()
-    pas = df_editado[df_editado["Seccion"].str.contains("Pasivo", na=False)]["Monto"].sum()
-    pat = df_editado[df_editado["Seccion"] == "Patrimonio"]["Monto"].sum()
-    ing = df_editado[df_editado["Seccion"] == "Ingresos"]["Monto"].sum()
-    gas = df_editado[df_editado["Seccion"] == "Costos y Gastos"]["Monto"].sum()
-    isr = df_editado[df_editado["Seccion"] == "Impuestos"]["Monto"].sum()
-    dif = act - (pas + pat)
+    if isinstance(df_editado, pd.DataFrame) and not df_editado.empty:
+        df_calc = df_editado.copy()
+        for col in ("Saldo_Declarado", "Ajuste_Auditoria"):
+            if col in df_calc.columns:
+                df_calc[col] = pd.to_numeric(df_calc[col], errors="coerce").fillna(0.0)
+            else:
+                df_calc[col] = 0.0
+        df_calc["Saldo_Auditado"] = df_calc["Saldo_Declarado"] + df_calc["Ajuste_Auditoria"]
+        st.session_state["df_cuadre"] = df_calc
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total Activos (RD$)", f"{act:,.2f}")
-    c2.metric("Pasivo + Patrimonio (RD$)", f"{(pas + pat):,.2f}")
-    c3.metric("Utilidad Neta (RD$)", f"{(ing - gas - isr):,.2f}")
-    c4.metric("Diferencia Cuadre (RD$)", f"{dif:,.2f}", delta_color="inverse" if dif != 0 else "normal")
-
-    if abs(dif) > 0.01:
-        st.warning(f"⚠️ Atención: Existe una diferencia de RD$ {dif:,.2f} entre Activos y Pasivo + Patrimonio. Ajusta las partidas antes de emitir el informe final.")
-    else:
-        st.success("✅ Ecuación Contable Cuadrada al 100% (Activos = Pasivos + Patrimonio).")
-
-    if st.button("💾 Guardar Auditoría en Base de Datos Local (SQLite)"):
-        if not rnc_in or not razon_in:
-            st.error("Por favor completa el RNC y la Razón Social en el panel izquierdo antes de guardar.")
-        else:
-            conn = sqlite3.connect(DB_PATH)
-            c = conn.cursor()
-            c.execute(
-                "INSERT INTO auditorias (rnc, razon_social, periodo, cpa_nombre, cpa_exequatur, cpa_icpard, datos_json, fecha_creacion) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (rnc_in, razon_in, periodo_in, cpa_nombre, cpa_exequatur, cpa_icpard, df_editado.to_json(orient="records"), datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-            )
-            conn.commit()
-            conn.close()
-            st.success("✅ Auditoría guardada exitosamente en la base de datos SQLite.")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Total Declarado", f"RD$ {df_calc['Saldo_Declarado'].sum():,.2f}")
+        c2.metric("Total Ajustes", f"RD$ {df_calc['Ajuste_Auditoria'].sum():,.2f}")
+        c3.metric("Total Auditado", f"RD$ {df_calc['Saldo_Auditado'].sum():,.2f}")
 
 with tab3:
-    st.subheader("Descarga de Reportería Oficial (Excel + Word con Firma y Sello)")
-    meta_actual = {
-        "rnc": rnc_in or "000-00000-0",
-        "razon_social": razon_in or "EMPRESA EJEMPLO, S.R.L.",
-        "periodo": periodo_in,
-        "cpa_nombre": cpa_nombre or "Contador Público Autorizado",
-        "cpa_exequatur": cpa_exequatur or "PENDIENTE",
-        "cpa_icpard": cpa_icpard or "PENDIENTE"
-    }
+    st.subheader("🏦 Banco Histórico Multi-Período (Acumular, Cargar, Editar, Clonar y Borrar)")
+    rnc_banco = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
+    razon_banco = st.session_state.get("razon_social_empresa", "") or "Entidad sin razón social"
 
-    col_d1, col_d2 = st.columns(2)
-    with col_d1:
-        excel_bytes = generar_excel_auditoria(meta_actual, st.session_state["df_cuentas"])
-        st.download_button(
-            label="📥 Descargar Matriz de Trabajo en Excel (.xlsx)",
-            data=excel_bytes,
-            file_name=f"Matriz_Auditoria_IR2_{meta_actual['rnc']}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True
-        )
-    with col_d2:
-        word_bytes = generar_word_auditoria(meta_actual, st.session_state["df_cuentas"])
-        st.download_button(
-            label="📥 Descargar Informe Auditor y EEFF en Word (.docx)",
-            data=word_bytes,
-            file_name=f"EEFF_Auditados_{meta_actual['rnc']}.docx",
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            use_container_width=True
-        )
-
-    st.divider()
-    st.subheader("🗄️ Historial de Auditorías Guardadas")
-    conn = sqlite3.connect(DB_PATH)
-    df_hist = pd.read_sql_query("SELECT id, rnc, razon_social, periodo, cpa_nombre, fecha_creacion FROM auditorias ORDER BY id DESC", conn)
-    conn.close()
-    if not df_hist.empty:
-        st.dataframe(df_hist, use_container_width=True)
-        id_sel = st.number_input("ID de Auditoría a Cargar o Eliminar", min_value=1, step=1)
-        b_col1, b_col2 = st.columns(2)
-        with b_col1:
-            if st.button("📂 Cargar Auditoría Seleccionada"):
-                conn = sqlite3.connect(DB_PATH)
-                row_db = conn.execute("SELECT rnc, razon_social, periodo, datos_json FROM auditorias WHERE id=?", (id_sel,)).fetchone()
-                conn.close()
-                if row_db:
-                    st.session_state["rnc"] = row_db[0]
-                    st.session_state["razon_social"] = row_db[1]
-                    st.session_state["periodo"] = row_db[2]
-                    st.session_state["df_cuentas"] = pd.read_json(io.StringIO(row_db[3]))
-                    st.rerun()
-        with b_col2:
-            if st.button("🗑️ Eliminar Registro Seleccionado"):
-                conn = sqlite3.connect(DB_PATH)
-                conn.execute("DELETE FROM auditorias WHERE id=?", (id_sel,))
-                conn.commit()
-                conn.close()
-                st.warning("Registro eliminado.")
-                st.rerun()
+    if len(rnc_banco) not in (9, 11):
+        st.info("Selecciona o valida un RNC (9 dígitos) o Cédula/RNC (11 dígitos) en la barra lateral para abrir su banco histórico.")
     else:
-        st.info("Aún no hay auditorías guardadas en el historial local.")
+        st.markdown(f"**Banco activo:** `{razon_banco}` (`{rnc_banco}`)")
+
+        col_n1, col_n2 = st.columns([3, 1])
+        with col_n1:
+            nuevo_per = st.text_input(
+                "Acumular o crear nuevo período en el banco (ej. 31 de diciembre de 2024, 2026-Q1)",
+                key="input_nuevo_periodo_banco",
+                on_change=on_cambio_campo_o_tab,
+            )
+        with col_n2:
+            st.write("")
+            st.write("")
+            if st.button("➕ Acumular Período", use_container_width=True):
+                per_limpio = (nuevo_per or "").strip()
+                if per_limpio:
+                    autoguardar_ahora("GUARDAR_PREVIO", f"Guardado antes de acumular {per_limpio}")
+                    cargar_entidad_y_periodo(rnc_banco, per_limpio)
+                    autoguardar_ahora("ACUMULAR_PERIODO", f"Período '{per_limpio}' agregado al banco.")
+                    st.rerun()
+
+        banco_filas = obtener_banco_acumulado_entidad(rnc_banco)
+        if banco_filas:
+            st.markdown("#### 📊 Períodos Acumulados en el Banco")
+            st.dataframe(pd.DataFrame(banco_filas), use_container_width=True, hide_index=True)
+
+            lista_per_banco = [f["Periodo"] for f in banco_filas]
+            per_gestion = st.selectbox(
+                "Seleccionar período del banco para editar, clonar o borrar",
+                options=lista_per_banco,
+                key="sel_periodo_gestion_banco",
+                on_change=on_cambio_campo_o_tab,
+            )
+
+            col_b1, col_b2, col_b3, col_b4 = st.columns([1.2, 1.3, 1.0, 1.5])
+            with col_b1:
+                if st.button("✏️ Cargar y Editar", use_container_width=True):
+                    autoguardar_ahora("GUARDAR_PREVIO", f"Guardado antes de editar {per_gestion}")
+                    cargar_entidad_y_periodo(rnc_banco, per_gestion)
+                    st.rerun()
+
+            with col_b2:
+                if st.button("🧬 Clonar a Período Actual", use_container_width=True):
+                    exp_base = cargar_expediente_periodo(rnc_banco, per_gestion)
+                    if exp_base:
+                        datos_base = exp_base.get("datos", {})
+                        st.session_state["datos_extraidos"] = sanear_json(datos_base.get("datos_extraidos", {}))
+                        cuadre_base = datos_base.get("cuadre_contable", [])
+                        st.session_state["df_cuadre"] = pd.DataFrame(cuadre_base) if cuadre_base else _df_cuadre_inicial()
+                        st.session_state["notas_expediente"] = datos_base.get("notas_expediente", "")
+                        autoguardar_ahora(
+                            "CLONAR_PERIODO",
+                            f"Clonado contenido desde período '{per_gestion}' hacia '{st.session_state.get('periodo_fiscal')}'.",
+                        )
+                        st.success(f"Datos clonados desde '{per_gestion}' hacia '{st.session_state.get('periodo_fiscal')}'.")
+                        st.rerun()
+
+            with col_b3:
+                confirmar_borrado = st.checkbox("Confirmar", key="chk_confirmar_borrado_periodo")
+
+            with col_b4:
+                if st.button(
+                    "🗑️ Borrar Período del Banco",
+                    type="secondary",
+                    disabled=not confirmar_borrado,
+                    use_container_width=True,
+                ):
+                    if eliminar_periodo_expediente(rnc_banco, per_gestion):
+                        st.session_state["chk_confirmar_borrado_periodo"] = False
+                        restantes = listar_periodos_entidad(rnc_banco)
+                        if restantes:
+                            cargar_entidad_y_periodo(rnc_banco, restantes[0]["periodo_fiscal"])
+                        else:
+                            st.session_state["datos_extraidos"] = {}
+                            st.session_state["df_cuadre"] = _df_cuadre_inicial()
+                            st.session_state["notas_expediente"] = ""
+                            st.session_state["archivo_origen_actual"] = ""
+                        st.success(f"Período '{per_gestion}' eliminado del banco.")
+                        st.rerun()
+
+            col_exp1, col_exp2 = st.columns(2)
+            with col_exp1:
+                excel_bytes = generar_excel_banco_entidad(rnc_banco, razon_banco)
+                st.download_button(
+                    label="📥 Exportar Todo el Banco a Excel (.xlsx)",
+                    data=excel_bytes,
+                    file_name=f"banco_historico_{rnc_banco}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+            with col_exp2:
+                payload_export = sanear_json(_construir_payload())
+                st.download_button(
+                    label="⬇️ Descargar Expediente Actual (JSON)",
+                    data=json.dumps(payload_export, ensure_ascii=False, indent=2),
+                    file_name=f"expediente_{rnc_banco}_{st.session_state.get('periodo_fiscal', 'periodo')}.json",
+                    mime="application/json",
+                    use_container_width=True,
+                )
+        else:
+            st.info("Aún no hay períodos acumulados en el banco para esta entidad.")
+
+with tab4:
+    st.subheader("Catálogo de Empresas / Personas Físicas y Bitácora de Autoguardado")
+    filtro_cli = st.text_input(
+        "Buscar cliente en base de datos por RNC, Cédula o Razón Social",
+        key="input_filtro_clientes_bd",
+        on_change=on_cambio_campo_o_tab,
+    )
+    lista_cli = listar_entidades(filtro_cli)
+
+    if lista_cli:
+        st.dataframe(
+            [
+                {
+                    "RNC / Cédula": c["id_fiscal"],
+                    "Tipo": c["tipo_persona"],
+                    "Razón Social": c["razon_social"] or "—",
+                    "Estado DGII": c["estado_dgii"] or "—",
+                    "Períodos Acumulados": c["total_periodos"],
+                    "Último Período": c["ultimo_periodo"] or "—",
+                    "Actualizado": c["actualizado_en"],
+                }
+                for c in lista_cli
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    rnc_bit = normalizar_id_fiscal(st.session_state.get("rnc_empresa", ""))
+    if len(rnc_bit) in (9, 11):
+        st.markdown("#### 🕒 Bitácora Cronológica del Expediente")
+        eventos = obtener_bitacora(rnc_bit, st.session_state.get("periodo_fiscal", ""), limite=35)
+        if eventos:
+            st.dataframe(
+                [
+                    {
+                        "Fecha / Hora": ev["registrado_en"],
+                        "Período": ev["periodo_fiscal"],
+                        "Acción": ev["accion"],
+                        "Detalle": ev["detalle"],
+                    }
+                    for ev in eventos
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
+# ==============================================================================
+# 9. AUTOGUARDADO AL FINAL DE CADA CICLO DE RENDERIZADO
+# ==============================================================================
+autoguardar_ahora()
