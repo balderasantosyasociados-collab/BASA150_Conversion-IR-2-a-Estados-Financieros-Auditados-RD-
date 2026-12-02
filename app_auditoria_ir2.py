@@ -1,2152 +1,962 @@
-from datetime import datetime
-from functools import wraps
-import io
-import json
-from pathlib import Path
-import re
-import sqlite3
-from docx import Document
-from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.shared import Pt, RGBColor
-import numpy as np
-import openpyxl
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-import pandas as pd
-from PIL import Image
-from pypdf import PdfReader
 import streamlit as st
+import pandas as pd
+import numpy as np
+import io
+import os
+import re
+from datetime import datetime
+
+# Librerías opcionales para lectura de PDF e Imágenes (OCR)
+try:
+    import fitz  # PyMuPDF
+    HAS_FITZ = True
+except ImportError:
+    HAS_FITZ = False
 
 try:
-  from rapidocr_onnxruntime import RapidOCR
+    import pdfplumber
+    HAS_PDFPLUMBER = True
+except ImportError:
+    HAS_PDFPLUMBER = False
 
-  ocr_engine = RapidOCR()
-  HAS_OCR = True
-except Exception:
-  HAS_OCR = False
+try:
+    from PIL import Image
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
 
-# ---------------------------------------------------------------------------
-# CONFIGURACIÓN DE PÁGINA Y ESTILO CLARO (ALTA LEGIBILIDAD)
-# ---------------------------------------------------------------------------
+try:
+    import pytesseract
+    HAS_TESSERACT = True
+except ImportError:
+    HAS_TESSERACT = False
+
+# ==============================================================================
+# CONFIGURACIÓN DE PÁGINA Y ESTILO (BASA - BALDERA SANTOS Y ASOCIADOS, SRL)
+# ==============================================================================
 st.set_page_config(
-    page_title="BASA Full App — Auditoría, IR-2, Anexo A1/B1, NIIF y Notas (RD)",
+    page_title="BASA IR2 Audit Suite | Estados Financieros e IR-2 (Multi-Período)",
     page_icon="📊",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="expanded"
 )
 
-st.markdown(
+# Estilo limpio en modo claro: fondo gris muy suave / blanco y tipografía negra
+st.markdown("""
+<style>
+    .stApp {
+        background-color: #F8F9FA;
+        color: #111111;
+    }
+    h1, h2, h3, h4, p, span, label, div {
+        color: #111111;
+    }
+    .stMetric {
+        background-color: #FFFFFF;
+        border: 1px solid #DCDFE4;
+        padding: 12px 16px;
+        border-radius: 6px;
+    }
+    .basa-header {
+        background-color: #FFFFFF;
+        border-left: 5px solid #111111;
+        border-top: 1px solid #DCDFE4;
+        border-right: 1px solid #DCDFE4;
+        border-bottom: 1px solid #DCDFE4;
+        padding: 16px 20px;
+        border-radius: 6px;
+        margin-bottom: 20px;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# ==============================================================================
+# CATÁLOGO DE CUENTAS BASE (ESTRUCTURA CONTABLE Y CASILLAS IR-2 DGII)
+# ==============================================================================
+cuentas_base = [
+    {"codigo": "1101", "cuenta": "Efectivo en Caja y Bancos", "categoria": "Activo Corriente", "naturaleza": "Deudora", "anexo_ir2": "A1-1"},
+    {"codigo": "1102", "cuenta": "Inversiones a Corto Plazo", "categoria": "Activo Corriente", "naturaleza": "Deudora", "anexo_ir2": "A1-2"},
+    {"codigo": "1201", "cuenta": "Cuentas por Cobrar Clientes", "categoria": "Activo Corriente", "naturaleza": "Deudora", "anexo_ir2": "A1-3"},
+    {"codigo": "1202", "cuenta": "Otras Cuentas por Cobrar", "categoria": "Activo Corriente", "naturaleza": "Deudora", "anexo_ir2": "A1-4"},
+    {"codigo": "1301", "cuenta": "Inventarios de Mercancías", "categoria": "Activo Corriente", "naturaleza": "Deudora", "anexo_ir2": "A1-5"},
+    {"codigo": "1401", "cuenta": "Gastos Pagados por Anticipado", "categoria": "Activo Corriente", "naturaleza": "Deudora", "anexo_ir2": "A1-6"},
+    {"codigo": "1501", "cuenta": "Propiedad, Planta y Equipo (Neto)", "categoria": "Activo No Corriente", "naturaleza": "Deudora", "anexo_ir2": "A1-7"},
+    {"codigo": "1601", "cuenta": "Activos Intangibles y Otros Activos", "categoria": "Activo No Corriente", "naturaleza": "Deudora", "anexo_ir2": "A1-8"},
+    {"codigo": "2101", "cuenta": "Cuentas por Pagar Proveedores", "categoria": "Pasivo Corriente", "naturaleza": "Acreedora", "anexo_ir2": "A1-9"},
+    {"codigo": "2102", "cuenta": "Retenciones y Acumulaciones por Pagar", "categoria": "Pasivo Corriente", "naturaleza": "Acreedora", "anexo_ir2": "A1-10"},
+    {"codigo": "2103", "cuenta": "Impuesto Sobre la Renta por Pagar", "categoria": "Pasivo Corriente", "naturaleza": "Acreedora", "anexo_ir2": "A1-11"},
+    {"codigo": "2201", "cuenta": "Préstamos Bancarios a Largo Plazo", "categoria": "Pasivo No Corriente", "naturaleza": "Acreedora", "anexo_ir2": "A1-12"},
+    {"codigo": "3101", "cuenta": "Capital Social Suscrito y Pagado", "categoria": "Patrimonio", "naturaleza": "Acreedora", "anexo_ir2": "A1-13"},
+    {"codigo": "3102", "cuenta": "Reserva Legal", "categoria": "Patrimonio", "naturaleza": "Acreedora", "anexo_ir2": "A1-14"},
+    {"codigo": "3103", "cuenta": "Resultados Acumulados de Ejercicios Anteriores", "categoria": "Patrimonio", "naturaleza": "Acreedora", "anexo_ir2": "A1-15"},
+    {"codigo": "4101", "cuenta": "Ingresos por Ventas y Servicios Gravados", "categoria": "Ingresos", "naturaleza": "Acreedora", "anexo_ir2": "B1-1"},
+    {"codigo": "4102", "cuenta": "Otros Ingresos Operativos y Financieros", "categoria": "Ingresos", "naturaleza": "Acreedora", "anexo_ir2": "B1-2"},
+    {"codigo": "5101", "cuenta": "Costo de Ventas y Servicios", "categoria": "Costos", "naturaleza": "Deudora", "anexo_ir2": "B1-3"},
+    {"codigo": "6101", "cuenta": "Sueldos, Salarios y Cargas Sociales", "categoria": "Gastos Operativos", "naturaleza": "Deudora", "anexo_ir2": "B1-4"},
+    {"codigo": "6102", "cuenta": "Honorarios Profesionales", "categoria": "Gastos Operativos", "naturaleza": "Deudora", "anexo_ir2": "B1-5"},
+    {"codigo": "6103", "cuenta": "Alquileres, Energía y Comunicaciones", "categoria": "Gastos Operativos", "naturaleza": "Deudora", "anexo_ir2": "B1-6"},
+    {"codigo": "6104", "cuenta": "Depreciación y Amortización (Cat. I, II y III)", "categoria": "Gastos Operativos", "naturaleza": "Deudora", "anexo_ir2": "B1-7"},
+    {"codigo": "6105", "cuenta": "Gastos Financieros y Comisiones Bancarias", "categoria": "Gastos Financieros", "naturaleza": "Deudora", "anexo_ir2": "B1-8"},
+    {"codigo": "6106", "cuenta": "Gastos No Deducibles Fiscalmente (Art. 288 CT)", "categoria": "Gastos No Deducibles", "naturaleza": "Deudora", "anexo_ir2": "G-Ajuste"}
+]
+
+# ==============================================================================
+# FUNCIONES DE EXTRACCIÓN MULTIFORMATO (PDF, IMAGEN OCR, EXCEL, CSV)
+# ==============================================================================
+def inicializar_balanza():
+    df = pd.DataFrame(cuentas_base)
+    df["saldo_inicial"] = 0.0
+    df["debitos"] = 0.0
+    df["creditos"] = 0.0
+    df["saldo_final"] = 0.0
+    return df
+
+def calcular_saldos(df):
+    df = df.copy()
+    for idx, row in df.iterrows():
+        if row["naturaleza"] == "Deudora":
+            df.at[idx, "saldo_final"] = float(row["saldo_inicial"]) + float(row["debitos"]) - float(row["creditos"])
+        else:
+            df.at[idx, "saldo_final"] = float(row["saldo_inicial"]) + float(row["creditos"]) - float(row["debitos"])
+    return df
+
+def extraer_texto_archivo(uploaded_file):
+    """Extrae texto desde PDF nativo, PDF escaneado (OCR), Imagen o Excel/CSV."""
+    nombre = uploaded_file.name.lower()
+    raw_bytes = uploaded_file.read()
+    uploaded_file.seek(0)
+    texto_extraido = ""
+    metodo = "Lectura directa"
+
+    if nombre.endswith(".pdf"):
+        if HAS_FITZ:
+            doc = fitz.open(stream=raw_bytes, filetype="pdf")
+            for page in doc:
+                txt = page.get_text("text")
+                if txt.strip():
+                    texto_extraido += txt + "\n"
+                elif HAS_PIL and HAS_TESSERACT:
+                    pix = page.get_pixmap(dpi=200)
+                    img = Image.open(io.BytesIO(pix.tobytes("png")))
+                    texto_extraido += pytesseract.image_to_string(img, lang="spa+eng") + "\n"
+                    metodo = "PDF Escaneado (OCR Tesseract)"
+            if metodo == "Lectura directa":
+                metodo = "PDF Digital (PyMuPDF)"
+        elif HAS_PDFPLUMBER:
+            with pdfplumber.open(io.BytesIO(raw_bytes)) as pdf:
+                for p in pdf.pages:
+                    texto_extraido += (p.extract_text() or "") + "\n"
+            metodo = "PDF Digital (pdfplumber)"
+        else:
+            texto_extraido = raw_bytes.decode("latin-1", errors="ignore")
+            metodo = "Lectura binaria básica (instale pymupdf/pytesseract para OCR completo)"
+
+    elif nombre.endswith((".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp")):
+        if HAS_PIL and HAS_TESSERACT:
+            img = Image.open(io.BytesIO(raw_bytes))
+            texto_extraido = pytesseract.image_to_string(img, lang="spa+eng")
+            metodo = "Imagen OCR (Tesseract)"
+        else:
+            metodo = "Imagen cargada (instale pillow + pytesseract para extracción automática OCR)"
+
+    elif nombre.endswith(".csv"):
+        df_tmp = pd.read_csv(io.BytesIO(raw_bytes))
+        texto_extraido = df_tmp.to_string()
+        metodo = "CSV Tabular"
+
+    elif nombre.endswith((".xlsx", ".xls")):
+        df_tmp = pd.read_excel(io.BytesIO(raw_bytes))
+        texto_extraido = df_tmp.to_string()
+        metodo = "Excel Tabular"
+
+    return texto_extraido, metodo
+
+def parsear_montos_desde_texto(texto, modo="balanza"):
     """
-    <style>
-        .stApp {
-            background-color: #f8fafc;
-            color: #0f172a;
-        }
-        .stDataFrame, .stTable, div[data-testid="stExpander"] {
-            background-color: #ffffff;
-            color: #0f172a;
-            border-radius: 8px;
-        }
-        h1, h2, h3, h4, p, span, label {
-            color: #0f172a;
-        }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+    Intenta mapear líneas de texto extraído (de Estados Auditados o Declaración Jurada IR-2)
+    hacia el catálogo de cuentas base.
+    """
+    df_res = inicializar_balanza()
+    if not texto.strip():
+        return df_res, 0
 
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = str(BASE_DIR / "auditoria_ir2_enterprise_rd.db")
+    palabras_clave = {
+        "1101": ["efectivo", "caja y bancos", "disponibilidades", "a1-1"],
+        "1102": ["inversiones a corto", "inversiones temporales", "a1-2"],
+        "1201": ["cuentas por cobrar clientes", "cuentas y documentos por cobrar", "a1-3"],
+        "1202": ["otras cuentas por cobrar", "cuentas por cobrar relacionadas", "a1-4"],
+        "1301": ["inventario", "mercancias", "existencias", "a1-5"],
+        "1401": ["pagados por anticipado", "anticipos", "a1-6"],
+        "1501": ["propiedad, planta", "activos fijos", "inmuebles", "maquinarias", "a1-7"],
+        "1601": ["intangibles", "otros activos", "a1-8"],
+        "2101": ["cuentas por pagar proveedores", "suplidores", "a1-9"],
+        "2102": ["retenciones", "acumulaciones por pagar", "itbis por pagar", "a1-10"],
+        "2103": ["impuesto sobre la renta por pagar", "isr por pagar", "a1-11"],
+        "2201": ["prestamos a largo plazo", "deuda a largo plazo", "a1-12"],
+        "3101": ["capital social", "capital suscrito", "a1-13"],
+        "3102": ["reserva legal", "a1-14"],
+        "3103": ["resultados acumulados", "utilidades retenidas", "beneficios acumulados", "a1-15"],
+        "4101": ["ingresos por ventas", "ingresos operacionales", "ventas netas", "ingresos brutos", "b1-1"],
+        "4102": ["otros ingresos", "ingresos financieros", "b1-2"],
+        "5101": ["costo de venta", "costo de los servicios", "b1-3"],
+        "6101": ["sueldos", "salarios", "gastos de personal", "b1-4"],
+        "6102": ["honorarios", "servicios profesionales", "b1-5"],
+        "6103": ["alquileres", "arrendamientos", "energia", "comunicaciones", "b1-6"],
+        "6104": ["depreciacion", "amortizacion", "b1-7"],
+        "6105": ["gastos financieros", "intereses bancarios", "b1-8"],
+        "6106": ["no deducibles", "gastos no admitidos", "art. 288", "anexo g"]
+    }
 
-MODELOS_INFORME_ICPARD = {
-    "01_COTIZADAS_LIMPIA": (
-        "01 - Opinión Limpia Entidades Cotizadas / Listadas (NIA 700 + Asuntos"
-        " Clave + Anexo 1 NIA 720)"
-    ),
-    "02_CONSOLIDADOS_COTIZADAS": (
-        "02 - Opinión Limpia EEFF Consolidados Entidades Cotizadas (NIA 700 +"
-        " Anexo 1 NIA 720)"
-    ),
-    "03_PRIVADAS_IMAGEN_FIEL": (
-        "03 - Opinión Limpia Entidades Privadas / SRL / EIRL / SAS — Marco de"
-        " Imagen Fiel (NIIF / PYMES)"
-    ),
-    "04_PRIVADAS_CUMPLIMIENTO": (
-        "04 - Opinión Limpia Entidades Privadas — Marco de Cumplimiento con"
-        " Fines Generales (RD)"
-    ),
-}
+    lineas = texto.lower().splitlines()
+    coincidencias = 0
+    patron_numero = re.compile(r"[-+]?\d{1,3}(?:,\d{3})*(?:\.\d+)?")
 
-CATALOGO_DEJA_REAL = [
-    # --- ANEXO A1 / ESTADO DE SITUACIÓN (ACTIVOS) ---
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Activo Corriente",
-        "Codigo": "A1-1.1",
-        "Cuenta": "Cajas y Bancos",
-        "Casilla_Ref": "Anexo A1 Cas. 1.1",
-        "Monto": 2770653.65,
-        "Nota_Ref": "Nota 1",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Activo Corriente",
-        "Codigo": "A1-1.2",
-        "Cuenta": "Cuentas por Cobrar a Clientes",
-        "Casilla_Ref": "Anexo A1 Cas. 1.2",
-        "Monto": 2326629.77,
-        "Nota_Ref": "Nota 2",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Activo No Corriente",
-        "Codigo": "A1-2.3",
-        "Cuenta": "Automóviles y Equipos (Categoría 2)",
-        "Casilla_Ref": "Anexo A1 Cas. 2.3 / D Cas. 9",
-        "Monto": 555000.00,
-        "Nota_Ref": "Nota 3",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Activo No Corriente",
-        "Codigo": "A1-4.1",
-        "Cuenta": "Otros Activos No Amortizables",
-        "Casilla_Ref": "Anexo A1 Cas. 4.1",
-        "Monto": 164099.68,
-        "Nota_Ref": "Nota 4",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Activo No Corriente",
-        "Codigo": "A1-4.2",
-        "Cuenta": "Impuesto Sobre la Renta Diferido o Anticipado",
-        "Casilla_Ref": "Anexo A1 Cas. 4.2 / ACT Cas. 5",
-        "Monto": 1094623.05,
-        "Nota_Ref": "Nota 4",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Activo No Corriente",
-        "Codigo": "A1-5.3",
-        "Cuenta": "Depreciación Acumulada Activos Fijos (Categoría 2)",
-        "Casilla_Ref": "Anexo A1 Cas. 5.3",
-        "Monto": -492900.36,
-        "Nota_Ref": "Nota 3",
-    },
-    # --- ESTADO DE SITUACIÓN (PASIVOS Y PATRIMONIO) ---
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Pasivo Corriente",
-        "Codigo": "A1-7.1",
-        "Cuenta": "Préstamos a Corto Plazo",
-        "Casilla_Ref": "Anexo A1 Cas. 7.1",
-        "Monto": 217274.50,
-        "Nota_Ref": "Nota 5",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Pasivo Corriente",
-        "Codigo": "A1-7.2",
-        "Cuenta": "Cuentas por Pagar",
-        "Casilla_Ref": "Anexo A1 Cas. 7.2",
-        "Monto": 10370287.98,
-        "Nota_Ref": "Nota 5",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Pasivo Corriente",
-        "Codigo": "A1-7.3",
-        "Cuenta": "Impuestos por Pagar",
-        "Casilla_Ref": "Anexo A1 Cas. 7.3 / D2 Cas. 27",
-        "Monto": 348026.70,
-        "Nota_Ref": "Nota 6",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Pasivo Corriente",
-        "Codigo": "A1-7.4",
-        "Cuenta": "Otras Cuentas por Pagar",
-        "Casilla_Ref": "Anexo A1 Cas. 7.4",
-        "Monto": 400405.09,
-        "Nota_Ref": "Nota 5",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Patrimonio",
-        "Codigo": "A1-10.1",
-        "Cuenta": "Capital Suscrito y Pagado",
-        "Casilla_Ref": "Anexo A1 Cas. 10.1",
-        "Monto": 500000.00,
-        "Nota_Ref": "Nota 7",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Patrimonio",
-        "Codigo": "A1-10.2",
-        "Cuenta": "Reserva Legal",
-        "Casilla_Ref": "Anexo A1 Cas. 10.2",
-        "Monto": 25000.00,
-        "Nota_Ref": "Nota 7",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Patrimonio",
-        "Codigo": "A1-10.4",
-        "Cuenta": "Beneficios (Pérdidas) de Ejercicios Anteriores",
-        "Casilla_Ref": "Anexo A1 Cas. 10.4 / Anexo E",
-        "Monto": -9876118.27,
-        "Nota_Ref": "Nota 7",
-    },
-    {
-        "Estado_Destino": "Estado de Situación (Anexo A1)",
-        "Seccion": "Patrimonio",
-        "Codigo": "A1-10.5",
-        "Cuenta": "Beneficio del Ejercicio Actual (Antes de ISR)",
-        "Casilla_Ref": "Anexo A1 Cas. 10.5 / B1 Cas. 14",
-        "Monto": 4478864.93,
-        "Nota_Ref": "Nota 7",
-    },
-    # --- ANEXO B1 / ESTADO DE RESULTADOS ---
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Ingresos",
-        "Codigo": "B1-1.1",
-        "Cuenta": "Ingresos Ventas Locales",
-        "Casilla_Ref": "Anexo B1 Cas. 1.1 / J Cas. 1.1",
-        "Monto": 35025356.66,
-        "Nota_Ref": "Nota 8",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Ingresos",
-        "Codigo": "B1-1.3",
-        "Cuenta": "Devoluciones Sobre Ventas",
-        "Casilla_Ref": "Anexo B1 Cas. 1.3 / J Cas. 1.4",
-        "Monto": -4734906.53,
-        "Nota_Ref": "Nota 8",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-5",
-        "Cuenta": "Costo de Venta",
-        "Casilla_Ref": "Anexo B1 Cas. 5 / D Cas. 39",
-        "Monto": 968695.65,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-6.1",
-        "Cuenta": "Sueldos y Salarios",
-        "Casilla_Ref": "Anexo B1 Cas. 6.1",
-        "Monto": 3195240.00,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-6.3",
-        "Cuenta": "Seguros (Personal)",
-        "Casilla_Ref": "Anexo B1 Cas. 6.3",
-        "Monto": 343352.62,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-6.4",
-        "Cuenta": "Aportación Seguridad Social (TSS)",
-        "Casilla_Ref": "Anexo B1 Cas. 6.4",
-        "Monto": 294065.08,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-6.5",
-        "Cuenta": "Aporte INFOTEP",
-        "Casilla_Ref": "Anexo B1 Cas. 6.5",
-        "Monto": 31952.70,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-7.2",
-        "Cuenta": "Honorarios por Servicios Profesionales (Personas Morales)",
-        "Casilla_Ref": "Anexo B1 Cas. 7.2",
-        "Monto": 66666.66,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-7.7",
-        "Cuenta": "Otros Gastos por Trabajos, Suministros y Servicios",
-        "Casilla_Ref": "Anexo B1 Cas. 7.7 / J Cas. 2.6",
-        "Monto": 20205494.71,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-8.1",
-        "Cuenta": "Arrendamientos de Inmuebles (Personas Físicas)",
-        "Casilla_Ref": "Anexo B1 Cas. 8.1 / D Cas. 8",
-        "Monto": 480000.00,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-9.4",
-        "Cuenta": "Reparaciones de Activos Fijos (Categoría 1)",
-        "Casilla_Ref": "Anexo B1 Cas. 9.4",
-        "Monto": 64995.12,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-12.1",
-        "Cuenta": "Gastos Financieros — Préstamos Instituciones Locales",
-        "Casilla_Ref": "Anexo B1 Cas. 12.1",
-        "Monto": 1519.28,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Costos y Gastos",
-        "Codigo": "B1-13.6",
-        "Cuenta": "Otros Gastos Extraordinarios",
-        "Casilla_Ref": "Anexo B1 Cas. 13.6",
-        "Monto": 159603.38,
-        "Nota_Ref": "Nota 9",
-    },
-    {
-        "Estado_Destino": "Estado de Resultados (Anexo B1)",
-        "Seccion": "Impuestos",
-        "Codigo": "IR2-12",
-        "Cuenta": "Impuesto Sobre la Renta Liquidado (IR-2)",
-        "Casilla_Ref": "IR-2 Casilla 12",
-        "Monto": 739391.78,
-        "Nota_Ref": "Nota 6",
-    },
-]
+    for linea in lineas:
+        nums = patron_numero.findall(linea)
+        if not nums:
+            continue
+        try:
+            valor = float(nums[-1].replace(",", ""))
+        except ValueError:
+            continue
 
-NOTAS_BASE_DEJA = [
-    (
-        1,
-        "NOTA-01",
-        "Nota 1. Efectivo y Equivalentes de Efectivo",
-        "A1-1.1 / 1101",
-        (
-            "Saldo en Cajas y Bancos según Anexo A1 Casilla 1.1: RD$"
-            " 2,770,653.65 (conciliado con auxiliar de bancos y estados de"
-            " cuenta)."
-        ),
-        2770653.65,
-        0.0,
-        2770653.65,
-        1,
-        0.0,
-    ),
-    (
-        2,
-        "NOTA-02",
-        "Nota 2. Cuentas por Cobrar a Clientes",
-        "A1-1.2 / 1103",
-        (
-            "Saldo en Cuentas por Cobrar Clientes según Anexo A1 Casilla 1.2:"
-            " RD$ 2,326,629.77."
-        ),
-        2326629.77,
-        0.0,
-        2326629.77,
-        1,
-        0.0,
-    ),
-    (
-        3,
-        "NOTA-03",
-        "Nota 3. Propiedad, Planta y Equipo y Depreciación Acumulada",
-        "A1-2.3, A1-5.3 / 1201",
-        (
-            "Activos fijos Categoría 2 por RD$ 555,000.00 y depreciación"
-            " acumulada por RD$ -492,900.36 (valor neto: RD$ 62,099.64;"
-            " ver Anexo D y D2)."
-        ),
-        555000.00,
-        492900.36,
-        62099.64,
-        1,
-        0.0,
-    ),
-    (
-        4,
-        "NOTA-04",
-        "Nota 4. Otros Activos e Impuesto Diferido / Anticipado",
-        "A1-4.1, A1-4.2 / 1106, 1109",
-        (
-            "Otros activos no amortizables RD$ 164,099.68 e ISR diferido o"
-            " anticipado RD$ 1,094,623.05 (Total otros activos: RD$"
-            " 1,258,722.73)."
-        ),
-        1258722.73,
-        0.0,
-        1258722.73,
-        1,
-        0.0,
-    ),
-    (
-        5,
-        "NOTA-05",
-        "Nota 5. Préstamos y Cuentas por Pagar Comerciales y Diversas",
-        "A1-7.1, A1-7.2, A1-7.4 / 2101, 2102, 2103",
-        (
-            "Préstamos RD$ 217,274.50, Cuentas por Pagar RD$ 10,370,287.98 y"
-            " Otras Cuentas por Pagar RD$ 400,405.09 según Anexo A1."
-        ),
-        0.0,
-        10987967.57,
-        -10987967.57,
-        1,
-        0.0,
-    ),
-    (
-        6,
-        "NOTA-06",
-        "Nota 6. Obligaciones Fiscales (IR-2, Activos y CRS)",
-        "A1-7.3, IR2-12 / 2105",
-        (
-            "Impuestos por pagar Anexo A1 Casilla 7.3: RD$ 348,026.70. ISR"
-            " liquidado IR-2: RD$ 739,391.78 (retenciones 623: RD$"
-            " 132,444.90; diferencia a pagar: RD$ 606,946.88; autorización de"
-            " pago: RD$ 488,227.42). Impuesto sobre Activos 1%: RD$"
-            " 53,234.83. CRS: liquidado RD$ 90,000.00."
-        ),
-        0.0,
-        348026.70,
-        -348026.70,
-        1,
-        0.0,
-    ),
-    (
-        7,
-        "NOTA-07",
-        "Nota 7. Patrimonio, Pérdidas Compensables y Beneficio del Ejercicio",
-        "A1-10.1..A1-10.5",
-        (
-            "Capital suscrito y pagado RD$ 500,000.00; Reserva legal RD$"
-            " 25,000.00; Pérdidas ejercicios anteriores RD$ -9,876,118.27"
-            " (pérdida compensable en Anexo E: RD$ 1,740,376.87); Beneficio"
-            " del ejercicio antes de ISR: RD$ 4,478,864.93."
-        ),
-        4503864.93,
-        9376118.27,
-        -4872253.34,
-        1,
-        0.0,
-    ),
-    (
-        8,
-        "NOTA-08",
-        "Nota 8. Ingresos de Operaciones Netos (Anexo B1 y Anexo J)",
-        "B1-1.1, B1-1.3",
-        (
-            "Ventas locales RD$ 35,025,356.66 menos devoluciones sobre ventas"
-            " RD$ -4,734,906.53 = Ingresos netos RD$ 30,290,450.13."
-        ),
-        0.0,
-        30290450.13,
-        -30290450.13,
-        1,
-        0.0,
-    ),
-    (
-        9,
-        "NOTA-09",
-        "Nota 9. Costos y Gastos Operacionales y Extraordinarios (Anexo B1)",
-        "B1-5..B1-13.6",
-        (
-            "Costo de venta RD$ 968,695.65; Gastos de personal RD$"
-            " 3,864,610.40; Servicios RD$ 20,272,161.37; Arrendamientos RD$"
-            " 480,000.00; Reparaciones AF RD$ 64,995.12; Financieros RD$"
-            " 1,519.28; Extraordinarios RD$ 159,603.38."
-        ),
-        25811585.20,
-        0.0,
-        25811585.20,
-        1,
-        0.0,
-    ),
-]
+        for codigo, kws in palabras_clave.items():
+            if codigo in linea or any(kw in linea for kw in kws):
+                idx = df_res.index[df_res["codigo"] == codigo][0]
+                nat = df_res.at[idx, "naturaleza"]
+                if nat == "Deudora":
+                    df_res.at[idx, "debitos"] = abs(valor)
+                else:
+                    df_res.at[idx, "creditos"] = abs(valor)
+                coincidencias += 1
+                break
 
-CUENTAS_NIIF_CATALOGO = [
-    # --- ACTIVO CORRIENTE ---
-    (
-        "1101",
-        "Efectivo y Equivalentes al Efectivo",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIC 7 / NIIF 7",
-        True,
-        "Auxiliar de Bancos, Cajas Chicas y Conciliaciones Bancarias",
-        (
-            "Desglose por moneda, bancos, restricciones de uso y equivalentes a"
-            " corto plazo (< 3 meses)."
-        ),
-        2770653.65,
-    ),
-    (
-        "1102",
-        "Inversiones Financieras a Corto Plazo",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIIF 9 / NIIF 7 / NIIF 13",
-        True,
-        "Auxiliar de Portafolio de Inversiones y Títulos Valores",
-        (
-            "Clasificación (costo amortizado, valor razonable), tasas de"
-            " interés, vencimientos y jerarquía de valor razonable."
-        ),
-        0.00,
-    ),
-    (
-        "1103",
-        "Cuentas por Cobrar Comerciales (Clientes)",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIIF 9 / NIIF 15 / NIIF 7",
-        True,
-        "Auxiliar de Clientes y Antigüedad de Saldos (Aging)",
-        (
-            "Desglose por cliente, análisis de vencimiento, deterioro acumulado"
-            " (pérdidas crediticias esperadas) y riesgo de crédito."
-        ),
-        2326629.77,
-    ),
-    (
-        "1104",
-        "Cuentas por Cobrar a Partes Relacionadas",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIC 24",
-        True,
-        "Auxiliar por Empresa Relacionada / Accionista",
-        (
-            "Naturaleza de la relación, montos de transacciones, plazos, tasas de"
-            " interés y garantías."
-        ),
-        0.00,
-    ),
-    (
-        "1105",
-        "Otras Cuentas por Cobrar (Empleados, Deudores Varios)",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIIF 9 / NIC 1",
-        True,
-        "Auxiliar de Deudores Diversos y Préstamos a Empleados",
-        (
-            "Detalle de conceptos significativos, anticipos a proveedores y"
-            " provisiones por incobrabilidad."
-        ),
-        0.00,
-    ),
-    (
-        "1106",
-        "Impuestos por Recuperar / Saldos a Favor",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIC 12 / NIC 1",
-        True,
-        "Auxiliar Fiscal de IVA, Retenciones y Pagos a Cuenta",
-        (
-            "Desglose por tipo de impuesto (IVA, ISR, aranceles) y periodos"
-            " fiscales pendientes de compensación o devolución."
-        ),
-        1094623.05,
-    ),
-    (
-        "1107",
-        "Inventarios (Materia Prima, En Proceso, Terminado)",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIC 2",
-        True,
-        "Kardex / Auxiliar de Almacén por Ítem y Lote",
-        (
-            "Políticas de valuación (PEPS, Promedio Ponderado), desglose por"
-            " categoría, deterioro por obsolescencia e inventarios pignorados."
-        ),
-        0.00,
-    ),
-    (
-        "1108",
-        "Activos Biológicos Corrientes",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIC 41",
-        True,
-        "Auxiliar Agropecuario / Inventario Biológico",
-        (
-            "Descripción física, métodos de valoración a valor razonable menos"
-            " costos de venta y conciliación de cambios."
-        ),
-        0.00,
-    ),
-    (
-        "1109",
-        "Gastos Pagados por Anticipado",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIC 1",
-        True,
-        "Auxiliar de Amortización de Seguros y Suscripciones",
-        (
-            "Detalle de pólizas de seguros, alquileres anticipados y calendario"
-            " de devengo a resultados."
-        ),
-        164099.68,
-    ),
-    (
-        "1110",
-        "Activos No Corrientes Mantenidos para la Venta",
-        "Estado de Situación Financiera",
-        "Activo Corriente",
-        True,
-        "NIIF 5",
-        True,
-        "Auxiliar de Activos en Proceso de Desapropiación",
-        (
-            "Descripción del activo, hechos y circunstancias de la venta"
-            " esperada, y pérdidas por deterioro reconocidas."
-        ),
-        0.00,
-    ),
-    # --- ACTIVO NO CORRIENTE ---
-    (
-        "1201",
-        "Propiedades, Planta y Equipo (Activos Fijos)",
-        "Estado de Situación Financiera",
-        "Activo No Corriente",
-        True,
-        "NIC 16 / NIC 36",
-        True,
-        "Auxiliar de Activos Fijos (Placa, Costo, Depreciación)",
-        (
-            "Cuadro de movimiento (adiciones, bajas, depreciación, deterioro),"
-            " vidas útiles, métodos de depreciación y activos en garantía."
-        ),
-        62099.64,
-    ),
-    (
-        "1202",
-        "Propiedades de Inversión",
-        "Estado de Situación Financiera",
-        "Activo No Corriente",
-        True,
-        "NIC 40",
-        True,
-        "Auxiliar de Inmuebles en Arrendamiento / Plusvalía",
-        (
-            "Modelo aplicado (costo o valor razonable), ingresos por alquileres,"
-            " gastos operativos directos y tasaciones."
-        ),
-        0.00,
-    ),
-    (
-        "1203",
-        "Activos Intangibles y Plusvalía (Goodwill)",
-        "Estado de Situación Financiera",
-        "Activo No Corriente",
-        True,
-        "NIC 38 / NIIF 3 / NIC 36",
-        True,
-        "Auxiliar de Licencias, Software, Marcas y Amortización",
-        (
-            "Vidas útiles (finitas o indefinidas), cuadro de movimientos,"
-            " pruebas de deterioro del Goodwill y gastos de I+D."
-        ),
-        0.00,
-    ),
-    (
-        "1204",
-        "Activos por Derecho de Uso (Arrendamientos)",
-        "Estado de Situación Financiera",
-        "Activo No Corriente",
-        True,
-        "NIIF 16",
-        True,
-        "Auxiliar de Contratos de Arrendamiento (Leasing)",
-        (
-            "Desglose por clase de activo subyacente, depreciación del derecho"
-            " de uso y adiciones del periodo."
-        ),
-        0.00,
-    ),
-    (
-        "1205",
-        "Inversiones en Asociadas y Negocios Conjuntos",
-        "Estado de Situación Financiera",
-        "Activo No Corriente",
-        True,
-        "NIC 28 / NIIF 12",
-        True,
-        "Auxiliar de Participaciones Patrimoniales",
-        (
-            "Nombre de la entidad, porcentaje de participación, país,"
-            " información financiera resumida y método de participación."
-        ),
-        0.00,
-    ),
-    (
-        "1206",
-        "Activos por Impuestos Diferidos",
-        "Estado de Situación Financiera",
-        "Activo No Corriente",
-        True,
-        "NIC 12",
-        True,
-        "Auxiliar de Diferencias Temporarias Deducibles",
-        (
-            "Origen de las diferencias temporarias, pérdidas fiscales"
-            " arrastrables y evidencia de recuperación futura."
-        ),
-        0.00,
-    ),
-    (
-        "1207",
-        "Instrumentos Financieros Derivados (Activo)",
-        "Estado de Situación Financiera",
-        "Activo No Corriente",
-        True,
-        "NIIF 9 / NIIF 7",
-        True,
-        "Auxiliar de Contratos Forward, Swaps y Opciones",
-        (
-            "Naturaleza de los derivados, contabilidad de coberturas, valor"
-            " nocional y valor razonable."
-        ),
-        0.00,
-    ),
-    # --- PASIVO CORRIENTE ---
-    (
-        "2101",
-        "Obligaciones Financieras y Préstamos a Corto Plazo",
-        "Estado de Situación Financiera",
-        "Pasivo Corriente",
-        True,
-        "NIIF 9 / NIIF 7 / NIC 7",
-        True,
-        "Auxiliar de Préstamos Bancarios y Tablas de Amortización",
-        (
-            "Entidad financiera, tasas de interés, vencimientos, garantías"
-            " otorgadas y conciliación de flujos de financiamiento."
-        ),
-        217274.50,
-    ),
-    (
-        "2102",
-        "Cuentas por Pagar Comerciales (Proveedores)",
-        "Estado de Situación Financiera",
-        "Pasivo Corriente",
-        True,
-        "NIIF 9 / NIIF 7",
-        True,
-        "Auxiliar de Proveedores y Antigüedad de Saldos",
-        (
-            "Desglose de proveedores locales y del exterior, plazos promedio de"
-            " pago y riesgo de liquidez."
-        ),
-        34386.37,
-    ),
-    (
-        "2103",
-        "Cuentas por Pagar a Partes Relacionadas",
-        "Estado de Situación Financiera",
-        "Pasivo Corriente",
-        True,
-        "NIC 24",
-        True,
-        "Auxiliar por Empresa Relacionada / Casa Matriz",
-        (
-            "Saldos pendientes, términos, condiciones y naturaleza de las"
-            " operaciones intercompañía."
-        ),
-        10335901.61,
-    ),
-    (
-        "2104",
-        "Beneficios a los Empleados por Pagar (Nómina)",
-        "Estado de Situación Financiera",
-        "Pasivo Corriente",
-        True,
-        "NIC 19",
-        True,
-        "Auxiliar de Nómina, Vacaciones, Bonos y Cargas Sociales",
-        (
-            "Desglose de sueldos, aguinaldos, vacaciones acumuladas y aportes"
-            " patronales pendientes."
-        ),
-        0.00,
-    ),
-    (
-        "2105",
-        "Impuestos por Pagar (Corrientes)",
-        "Estado de Situación Financiera",
-        "Pasivo Corriente",
-        True,
-        "NIC 12 / NIC 1",
-        True,
-        "Auxiliar de Impuestos por Pagar y Retenciones",
-        (
-            "Desglose de Impuesto sobre la Renta, IVA por pagar, retenciones en"
-            " la fuente e impuestos municipales."
-        ),
-        348026.70,
-    ),
-    (
-        "2106",
-        "Pasivos por Contratos (Ingresos Diferidos / Anticipos)",
-        "Estado de Situación Financiera",
-        "Pasivo Corriente",
-        True,
-        "NIIF 15",
-        True,
-        "Auxiliar de Anticipos de Clientes y Obligaciones de Desempeño",
-        (
-            "Saldo inicial y final de pasivos de contratos, e ingresos"
-            " reconocidos en el periodo provenientes de saldos iniciales."
-        ),
-        0.00,
-    ),
-    (
-        "2107",
-        "Provisiones a Corto Plazo",
-        "Estado de Situación Financiera",
-        "Pasivo Corriente",
-        True,
-        "NIC 37",
-        True,
-        "Auxiliar de Provisiones (Garantías, Litigios, Reestructuración)",
-        (
-            "Movimiento de la provisión (saldo inicial, adiciones, usos,"
-            " reversiones), naturaleza de la obligación e incertidumbres."
-        ),
-        0.00,
-    ),
-    # --- PASIVO NO CORRIENTE ---
-    (
-        "2201",
-        "Préstamos y Bonos Emitidos a Largo Plazo",
-        "Estado de Situación Financiera",
-        "Pasivo No Corriente",
-        True,
-        "NIIF 9 / NIIF 7 / NIC 7",
-        True,
-        "Auxiliar de Deuda a Largo Plazo y Covenants",
-        (
-            "Cronograma de vencimientos futuros, tasas efectivas, cumplimiento"
-            " de covenants financieros y garantías."
-        ),
-        0.00,
-    ),
-    (
-        "2202",
-        "Pasivos por Arrendamientos a Largo Plazo",
-        "Estado de Situación Financiera",
-        "Pasivo No Corriente",
-        True,
-        "NIIF 16",
-        True,
-        "Auxiliar de Pasivos por Leasing (Valor Presente)",
-        (
-            "Análisis de vencimientos de pagos futuros mínimos, tasa"
-            " incremental de endeudamiento y salidas de efectivo totales."
-        ),
-        0.00,
-    ),
-    (
-        "2203",
-        "Beneficios Post-Empleo y Pensiones (Largo Plazo)",
-        "Estado de Situación Financiera",
-        "Pasivo No Corriente",
-        True,
-        "NIC 19",
-        True,
-        "Auxiliar de Cálculo Actuarial (Indemnizaciones / Pensiones)",
-        (
-            "Supuestos actuariales (tasa de descuento, incremento salarial),"
-            " conciliación del valor presente de la obligación."
-        ),
-        0.00,
-    ),
-    (
-        "2204",
-        "Pasivos por Impuestos Diferidos",
-        "Estado de Situación Financiera",
-        "Pasivo No Corriente",
-        True,
-        "NIC 12",
-        True,
-        "Auxiliar de Diferencias Temporarias Imponibles",
-        (
-            "Desglose por tipo de diferencia temporaria (ej. depreciación"
-            " acelerada, revaluaciones) y movimiento del periodo."
-        ),
-        0.00,
-    ),
-]
+    return calcular_saldos(df_res), coincidencias
 
+# ==============================================================================
+# FUNCIONES DE AUDITORÍA, MULTI-PERÍODO Y CÁLCULO FISCAL (DGII)
+# ==============================================================================
+def calcular_metricas_periodo(df_calc, tasa_isr, tasa_activos, anticipos, retenciones):
+    activo_cte = df_calc[df_calc["categoria"] == "Activo Corriente"]["saldo_final"].sum()
+    activo_no_cte = df_calc[df_calc["categoria"] == "Activo No Corriente"]["saldo_final"].sum()
+    total_activos = activo_cte + activo_no_cte
 
-# ---------------------------------------------------------------------------
-# BASE DE DATOS Y GUARDIÁN DE FUNCIONES
-# ---------------------------------------------------------------------------
-def get_db_connection() -> sqlite3.Connection:
-  Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-  conn = sqlite3.connect(DB_PATH, timeout=30, check_same_thread=False)
-  conn.row_factory = sqlite3.Row
-  return conn
+    pasivo_cte = df_calc[df_calc["categoria"] == "Pasivo Corriente"]["saldo_final"].sum()
+    pasivo_no_cte = df_calc[df_calc["categoria"] == "Pasivo No Corriente"]["saldo_final"].sum()
+    total_pasivos = pasivo_cte + pasivo_no_cte
 
+    patrimonio_base = df_calc[df_calc["categoria"] == "Patrimonio"]["saldo_final"].sum()
 
-def init_db(conn: sqlite3.Connection | None = None) -> None:
-  cerrar = False
-  if conn is None:
-    conn = get_db_connection()
-    cerrar = True
-  try:
-    cur = conn.cursor()
-    cur.execute("PRAGMA journal_mode=WAL;")
-    cur.execute("""
-            CREATE TABLE IF NOT EXISTS funciones_aprobadas_guardian (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                nombre_funcion TEXT NOT NULL UNIQUE,
-                modulo TEXT DEFAULT 'BASA_FULL_APP',
-                estado TEXT DEFAULT 'APROBADA',
-                fecha_registro TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """)
-    cur.execute("""
-            CREATE TABLE IF NOT EXISTS auditorias (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                rnc TEXT NOT NULL,
-                razon_social TEXT NOT NULL,
-                periodo TEXT NOT NULL,
-                modelo_informe TEXT DEFAULT '03_PRIVADAS_IMAGEN_FIEL',
-                cpa_nombre TEXT,
-                cpa_exequatur TEXT,
-                cpa_icpard TEXT,
-                datos_json TEXT NOT NULL,
-                auxiliares_json TEXT NOT NULL,
-                notas_json TEXT NOT NULL,
-                anexos_json TEXT NOT NULL,
-                fecha_creacion TEXT NOT NULL
-            )
-            """)
-    cur.execute("""
-            CREATE TABLE IF NOT EXISTS notas_financieras_autonomas (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                numero_nota INTEGER NOT NULL UNIQUE,
-                codigo_nota TEXT NOT NULL,
-                titulo_nota TEXT NOT NULL,
-                cuentas_vinculadas TEXT NOT NULL,
-                contenido_nota TEXT DEFAULT '',
-                total_debito REAL NOT NULL DEFAULT 0.0,
-                total_credito REAL NOT NULL DEFAULT 0.0,
-                saldo_neto REAL NOT NULL DEFAULT 0.0,
-                conciliado INTEGER NOT NULL DEFAULT 0,
-                diferencia REAL NOT NULL DEFAULT 0.0,
-                actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """)
-    cur.execute("""
-            CREATE TABLE IF NOT EXISTS cuentas_estados_financieros (
-                id_cuenta INTEGER PRIMARY KEY AUTOINCREMENT,
-                codigo_cuenta VARCHAR(20) NOT NULL UNIQUE,
-                nombre_cuenta VARCHAR(150) NOT NULL,
-                estado_financiero VARCHAR(50) NOT NULL,
-                rubro_principal VARCHAR(50) NOT NULL,
-                requiere_nota INTEGER DEFAULT 1,
-                norma_niif_aplicable VARCHAR(100) NOT NULL,
-                requiere_auxiliar INTEGER DEFAULT 1,
-                tipo_auxiliar_requerido VARCHAR(150) NOT NULL,
-                descripcion_nota_revelacion TEXT NOT NULL,
-                saldo_actual REAL NOT NULL DEFAULT 0.0,
-                actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """)
-    cur.execute("""
-            CREATE TABLE IF NOT EXISTS notas_dinamicas_niif (
-                codigo_cuenta VARCHAR(20) PRIMARY KEY,
-                titulo_nota VARCHAR(200) NOT NULL,
-                norma_niif VARCHAR(100) NOT NULL,
-                auxiliar_requerido VARCHAR(150) NOT NULL,
-                revelacion_requerida TEXT NOT NULL,
-                nota_redaccion_cpa TEXT DEFAULT '',
-                saldo_cuenta REAL NOT NULL DEFAULT 0.0,
-                actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """)
-    cur.execute("""
-            CREATE TABLE IF NOT EXISTS configuracion_privada_cpa (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                cedula_privada TEXT DEFAULT '',
-                celular_privado TEXT DEFAULT '',
-                cuenta_bancaria_privada TEXT DEFAULT '',
-                actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """)
-    cur.execute("""
-            INSERT OR IGNORE INTO configuracion_privada_cpa
-                (id, cedula_privada, celular_privado, cuenta_bancaria_privada)
-            VALUES (1, '', '', '')
-            """)
+    ingresos = df_calc[df_calc["categoria"] == "Ingresos"]["saldo_final"].sum()
+    costos = df_calc[df_calc["categoria"] == "Costos"]["saldo_final"].sum()
+    utilidad_bruta = ingresos - costos
 
-    cnt_n = cur.execute(
-        "SELECT COUNT(*) FROM notas_financieras_autonomas"
-    ).fetchone()[0]
-    if int(cnt_n or 0) == 0:
-      cur.executemany(
-          """
-                INSERT OR IGNORE INTO notas_financieras_autonomas
-                    (numero_nota, codigo_nota, titulo_nota, cuentas_vinculadas, contenido_nota,
-                     total_debito, total_credito, saldo_neto, conciliado, diferencia)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-          NOTAS_BASE_DEJA,
-      )
+    gastos_op = df_calc[df_calc["categoria"] == "Gastos Operativos"]["saldo_final"].sum()
+    gastos_fin = df_calc[df_calc["categoria"] == "Gastos Financieros"]["saldo_final"].sum()
+    gastos_no_ded = df_calc[df_calc["categoria"] == "Gastos No Deducibles"]["saldo_final"].sum()
 
-    for row in CUENTAS_NIIF_CATALOGO:
-      (
-          cod,
-          nom,
-          ef,
-          rub,
-          req_n,
-          norma,
-          req_a,
-          aux,
-          desc_n,
-          saldo_ini,
-      ) = row
-      cur.execute(
-          """
-                INSERT OR IGNORE INTO cuentas_estados_financieros
-                    (codigo_cuenta, nombre_cuenta, estado_financiero, rubro_principal,
-                     requiere_nota, norma_niif_aplicable, requiere_auxiliar,
-                     tipo_auxiliar_requerido, descripcion_nota_revelacion, saldo_actual)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-          (
-              cod,
-              nom,
-              ef,
-              rub,
-              1 if req_n else 0,
-              norma,
-              1 if req_a else 0,
-              aux,
-              desc_n,
-              saldo_ini,
-          ),
-      )
-      cur.execute(
-          """
-                INSERT OR IGNORE INTO notas_dinamicas_niif
-                    (codigo_cuenta, titulo_nota, norma_niif, auxiliar_requerido,
-                     revelacion_requerida, nota_redaccion_cpa, saldo_cuenta)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-          (
-              cod,
-              f"Nota {cod} — {nom}",
-              norma,
-              aux,
-              desc_n,
-              (
-                  f"Política contable y revelación para {nom} ({norma})."
-                  f" Auxiliar requerido: {aux}."
-              ),
-              saldo_ini,
-          ),
-      )
-    conn.commit()
-  finally:
-    if cerrar:
-      conn.close()
+    utilidad_contable = utilidad_bruta - (gastos_op + gastos_fin + gastos_no_ded)
+    renta_neta_imponible = max(0.0, utilidad_contable + gastos_no_ded)
 
+    isr_liquidado = renta_neta_imponible * (tasa_isr / 100.0)
+    impuesto_activos = max(0.0, total_activos * (tasa_activos / 100.0))
+    impuesto_determinado = max(isr_liquidado, impuesto_activos)
+    saldo_pagar_favor = impuesto_determinado - anticipos - retenciones
 
-init_db()
+    return {
+        "activo_cte": activo_cte,
+        "activo_no_cte": activo_no_cte,
+        "total_activos": total_activos,
+        "pasivo_cte": pasivo_cte,
+        "pasivo_no_cte": pasivo_no_cte,
+        "total_pasivos": total_pasivos,
+        "patrimonio_base": patrimonio_base,
+        "ingresos": ingresos,
+        "costos": costos,
+        "utilidad_bruta": utilidad_bruta,
+        "gastos_op": gastos_op,
+        "gastos_fin": gastos_fin,
+        "gastos_no_ded": gastos_no_ded,
+        "utilidad_contable": utilidad_contable,
+        "renta_neta_imponible": renta_neta_imponible,
+        "isr_liquidado": isr_liquidado,
+        "impuesto_activos": impuesto_activos,
+        "impuesto_determinado": impuesto_determinado,
+        "saldo_pagar_favor": saldo_pagar_favor,
+        "anticipos": anticipos,
+        "retenciones": retenciones
+    }
 
+def construir_tabla_ir2(m, tasa_isr, tasa_activos):
+    return {
+        "1. Ingresos Brutos Totales (Anexo B1)": m["ingresos"],
+        "2. Costos de Venta y Servicios": m["costos"],
+        "3. Utilidad Bruta": m["utilidad_bruta"],
+        "4. Gastos Operativos y Financieros Deducibles": m["gastos_op"] + m["gastos_fin"],
+        "5. Gastos Contables No Deducibles": m["gastos_no_ded"],
+        "6. Utilidad Neta Contable": m["utilidad_contable"],
+        "7. (+) Adiciones por Gastos No Deducibles (Anexo G)": m["gastos_no_ded"],
+        "8. Renta Neta Imponible": m["renta_neta_imponible"],
+        f"9. Impuesto Sobre la Renta Liquidado ({tasa_isr}%)": m["isr_liquidado"],
+        f"10. Impuesto a los Activos ({tasa_activos}%)": m["impuesto_activos"],
+        "11. Impuesto Determinado (Mayor entre ISR e Imp. Activos)": m["impuesto_determinado"],
+        "12. (-) Anticipos Pagados": m["anticipos"],
+        "13. (-) Retenciones Acreditables (2%)": m["retenciones"],
+        "14. Diferencia a Pagar / (Saldo a Favor)": m["saldo_pagar_favor"]
+    }
 
-def registrar_y_proteger_funcion_aprobada(func=None, *, modulo: str = "FULL_APP"):
-  def _decorador(f):
-    try:
-      with get_db_connection() as conn:
-        init_db(conn)
-        conn.execute(
-            """
-                    INSERT OR IGNORE INTO funciones_aprobadas_guardian (nombre_funcion, modulo)
-                    VALUES (?, ?)
-                    """,
-            (f.__name__, modulo),
+# ==============================================================================
+# REPORTE DE DICTAMEN FINAL ICPARD (MODELO 02 CONSOLIDADO COTIZADAS + ANEXO 1)
+# ==============================================================================
+def construir_dictamen_02_completo(
+    empresa,
+    rnc,
+    periodo_actual,
+    fecha_cierre_texto,
+    m_act,
+    socio_encargo="Lic. Pedro Baldera Rondón, CPA, AFA",
+    registro_icpard="Pendiente de completar",
+    direccion_firma="Brisas del Este, Santo Domingo Este, República Dominicana",
+    asunto_desc="[Descripción del asunto incluyendo la referencia a la revelación hecha en los estados financieros, de existir]",
+    asunto_just="[Explicación del por qué el auditor consideró el asunto como de mayor importancia en la auditoría]",
+    asunto_trat="[Descripción de cómo este asunto fue tratado en la auditoría, procedimientos relevantes y observaciones clave]",
+    escenario_nia720="Recibidas previamente a la emisión del informe"
+):
+    patrimonio_total_calc = m_act["patrimonio_base"] + m_act["utilidad_contable"]
+
+    if escenario_nia720 == "Recibidas previamente a la emisión del informe":
+        bloque_nia720 = (
+            "OTRA INFORMACION\n"
+            "La gerencia es responsable por la otra información. La otra información comprende [describa la otra información recibida] "
+            "(pero no incluye los estados financieros ni nuestro correspondiente informe de auditoría sobre los mismos).\n"
+            "Nuestra opinión sobre los estados financieros no abarca la otra información y no expresamos ninguna forma de conclusión que "
+            "proporcione un grado de seguridad al respecto. En relación con nuestra auditoría de los estados financieros, nuestra responsabilidad "
+            "es leer la otra información identificada anteriormente y, al hacerlo, considerar si la otra información es materialmente inconsistente "
+            "con los estados financieros o nuestros conocimientos obtenidos en la auditoría, o pareciera ser que existe un error material. Si, basados "
+            "en el trabajo que hemos realizado, concluimos que existe un error material en esa otra información, estamos obligados a informar ese hecho. "
+            "No tenemos nada que informar al respecto."
         )
-        conn.commit()
-    except sqlite3.Error as exc:
-      print(f"[Guardián Aviso] {f.__name__}: {exc}")
-
-    @wraps(f)
-    def _envoltura(*args, **kwargs):
-      try:
-        init_db()
-      except sqlite3.Error:
-        pass
-      return f(*args, **kwargs)
-
-    return _envoltura
-
-  if callable(func):
-    return _decorador(func)
-  return _decorador
-
-
-# ---------------------------------------------------------------------------
-# EXTRACCIÓN MULTI-ARCHIVO Y CÁLCULO CONTABLE / FISCAL
-# ---------------------------------------------------------------------------
-@registrar_y_proteger_funcion_aprobada(modulo="EXTRACCION_MULTI")
-def extraer_texto_archivo_multiple(uploaded_file) -> str:
-  nombre = uploaded_file.name.lower()
-  texto = f"\n=== ARCHIVO: {uploaded_file.name} ===\n"
-  if nombre.endswith(".pdf"):
-    reader = PdfReader(uploaded_file)
-    for idx_p, page in enumerate(reader.pages, 1):
-      t = page.extract_text()
-      if t and t.strip():
-        texto += f"\n--- PÁGINA {idx_p} ---\n{t}"
-  elif nombre.endswith((".png", ".jpg", ".jpeg", ".tiff", ".bmp")):
-    if HAS_OCR:
-      img = Image.open(uploaded_file)
-      res, _ = ocr_engine(np.array(img))
-      if res:
-        texto += "\n".join([str(item[1]) for item in res])
+    elif escenario_nia720 == "Recibidas parcialmente previo a la emisión":
+        bloque_nia720 = (
+            "OTRA INFORMACION\n"
+            "La gerencia es responsable por la otra información. La otra información comprende [describa la otra información recibida] "
+            "(pero no incluye los estados financieros ni nuestro correspondiente informe de auditoría sobre los mismos), que obtuvimos antes de la "
+            "fecha de este informe del auditor, y [describa la otra información no recibida aún], que se espera que se ponga a nuestra disposición "
+            "después de esa fecha.\n"
+            "Nuestra opinión sobre los estados financieros no abarca la otra información y no expresamos ninguna forma de conclusión que proporcione "
+            "un grado de seguridad al respecto. En relación con nuestra auditoría de los estados financieros, nuestra responsabilidad es leer la otra "
+            "información identificada anteriormente y, al hacerlo, considerar si la otra información es materialmente inconsistente con los estados "
+            "financieros o nuestros conocimientos obtenidos en la auditoría, o pareciera ser que existe un error material. Si, basados en el trabajo que "
+            "hemos realizado, concluimos que existe un error material en esa otra información, estamos obligados a informar ese hecho. No tenemos nada "
+            "que informar a este respecto.\n"
+            "Cuando leamos [describir la otra información no recibida aún], si concluimos que existe un error material en la misma, estamos obligados "
+            "a comunicar el asunto a los encargados del gobierno corporativo y [describir acciones aplicables en la jurisdicción]."
+        )
+    elif escenario_nia720 == "No recibidas previo a la emisión":
+        bloque_nia720 = (
+            "OTRA INFORMACION\n"
+            "La gerencia es responsable por la otra información. La otra información comprende [describa la otra información no recibida aún] "
+            "(pero no incluye los estados financieros ni nuestro correspondiente informe de auditoría sobre los mismos), que se espera que se ponga a "
+            "nuestra disposición después de la fecha de este informe del auditor.\n"
+            "Nuestra opinión sobre los estados financieros no abarca la otra información y no expresamos ninguna forma de conclusión que proporcione "
+            "un grado de seguridad al respecto. En relación con nuestra auditoría de los estados financieros, nuestra responsabilidad es leer la otra "
+            "información identificada anteriormente y, al hacerlo, considerar si la otra información es materialmente inconsistente con los estados "
+            "financieros o nuestros conocimientos obtenidos en la auditoría, o pareciera ser que existe un error material.\n"
+            "Cuando leamos [describir la otra información no recibida aún], si concluimos que existe un error material en la misma, estamos obligados "
+            "a comunicar el asunto a los encargados del gobierno corporativo y [describir acciones aplicables en la jurisdicción]."
+        )
     else:
-      texto += (
-          "OCR no disponible; puede ingresar o editar montos manualmente."
-      )
-  elif nombre.endswith((".xlsx", ".xls")):
-    xls = pd.ExcelFile(uploaded_file)
-    for hoja in xls.sheet_names:
-      df_s = xls.parse(hoja)
-      texto += f"\n--- HOJA: {hoja} ---\n{df_s.to_string()}"
-  elif nombre.endswith(".csv"):
-    texto += pd.read_csv(uploaded_file).to_string()
-  elif nombre.endswith(".docx"):
-    d_in = Document(uploaded_file)
-    for p in d_in.paragraphs:
-      if p.text.strip():
-        texto += p.text + "\n"
-    for tbl in d_in.tables:
-      for row in tbl.rows:
-        texto += " | ".join([c.text.strip() for c in row.cells]) + "\n"
-  else:
-    texto += uploaded_file.read().decode("utf-8", errors="ignore")
-  return texto
-
-
-def _extraer_montos_mayores_001(texto: str) -> list[dict]:
-  hallazgos = []
-  for linea in texto.splitlines():
-    linea_s = linea.strip()
-    if not linea_s:
-      continue
-    for m in re.finditer(r"(-?\d{1,3}(?:,\d{3})*\.\d{2})", linea_s):
-      raw_num = m.group(1).replace(",", "")
-      try:
-        val = float(raw_num)
-      except ValueError:
-        continue
-      if abs(val) >= 0.01 and abs(val) <= 1e11:
-        concepto = re.sub(r"\s+", " ", linea_s[: m.start()]).strip(" :-|+")
-        hallazgos.append({
-            "Concepto_Detectado": (
-                concepto[:110] if concepto else "Partida Detectada"
-            ),
-            "Monto_RD": val,
-            "Linea_Origen": linea_s[:140],
-        })
-  return hallazgos
-
-
-@registrar_y_proteger_funcion_aprobada(modulo="PARSER_EXPEDIENTE")
-def parsear_expediente_completo(texto_combinado: str):
-  df_base = pd.DataFrame(CATALOGO_DEJA_REAL).copy()
-  rnc_m = re.search(
-      r"\b(\d{1}-\d{2}-\d{5}-\d{1}|\d{9}|\d{11})\b", texto_combinado
-  )
-  razon_m = re.search(
-      r"Raz[óo]n\s+social/Nombre\s*[:\n\r]+\s*([A-ZÁÉÍÓÚÑ0-9 ,.&/-]+)",
-      texto_combinado,
-      re.IGNORECASE,
-  )
-  per_m = re.search(
-      r"Periodo\s+Fiscal[^\d\n]{0,20}(\d{6})", texto_combinado, re.IGNORECASE
-  )
-
-  meta_det = {
-      "rnc": rnc_m.group(1) if rnc_m else "131224385",
-      "razon_social": (
-          razon_m.group(1).strip() if razon_m else "DEJA INDUSTRIAL EIRL"
-      ),
-      "periodo": per_m.group(1) if per_m else "202609",
-  }
-
-  t_low = texto_combinado.lower()
-
-  def _buscar(patrones):
-    for pat in patrones:
-      mm = re.search(pat, t_low)
-      if mm:
-        v = float(mm.group(1).replace(",", ""))
-        if abs(v) >= 0.01:
-          return v
-    return None
-
-  actualizaciones = {
-      "A1-1.1": _buscar([r"cajas y bancos[^\d\n]{0,35}([\d,]+\.\d{2})"]),
-      "A1-1.2": _buscar(
-          [r"cuentas por cobrar a clientes[^\d\n]{0,35}([\d,]+\.\d{2})"]
-      ),
-      "A1-2.3": _buscar(
-          [r"autom[óo]viles y equipos \(categoria 2\)[^\d\n]{0,35}([\d,]+\.\d{2})"]
-      ),
-      "A1-4.1": _buscar(
-          [r"otros activos no amortizables[^\d\n]{0,35}([\d,]+\.\d{2})"]
-      ),
-      "A1-4.2": _buscar([
-          r"impuesto sobre la renta diferido o anticipado[^\d\n]{0,35}([\d,]+\.\d{2})"
-      ]),
-      "A1-7.1": _buscar(
-          [r"7\.1\s*\|\s*pr[ée]stamos[^\d\n]{0,35}([\d,]+\.\d{2})"]
-      ),
-      "A1-7.2": _buscar(
-          [r"7\.2\s*\|\s*cuentas por pagar[^\d\n]{0,35}([\d,]+\.\d{2})"]
-      ),
-      "A1-7.3": _buscar(
-          [r"7\.3\s*\|\s*impuestos por pagar[^\d\n]{0,35}([\d,]+\.\d{2})"]
-      ),
-      "A1-7.4": _buscar(
-          [r"7\.4\s*\|\s*otras cuentas por pagar[^\d\n]{0,35}([\d,]+\.\d{2})"]
-      ),
-      "B1-1.1": _buscar(
-          [r"1\.1\s*\|\s*ingresos ventas locales[^\d\n]{0,35}([\d,]+\.\d{2})"]
-      ),
-      "B1-5": _buscar(
-          [r"5\s*\|\s*costo de venta[^\d\n]{0,35}([\d,]+\.\d{2})"]
-      ),
-      "IR2-12": _buscar(
-          [r"12\s+impuesto liquidado[^\d\n]{0,45}([\d,]+\.\d{2})"]
-      ),
-  }
-  for cod, val in actualizaciones.items():
-    if val is not None and abs(val) >= 0.01:
-      df_base.loc[df_base["Codigo"] == cod, "Monto"] = val
-
-  df_filtrado = df_base[df_base["Monto"].abs() >= 0.01].copy().reset_index(
-      drop=True
-  )
-  todos_montos = _extraer_montos_mayores_001(texto_combinado)
-  df_montos_det = pd.DataFrame(todos_montos) if todos_montos else pd.DataFrame(
-      columns=["Concepto_Detectado", "Monto_RD", "Linea_Origen"]
-  )
-
-  anexos_resumen = {
-      "ingresos_netos_b1": 30290450.13,
-      "ingresos_anticipos_ir2_e": 29321754.48,
-      "beneficio_antes_imp_ir2_b1": 4478864.93,
-      "perdidas_compensadas_ir2_8_e": 1740376.87,
-      "renta_neta_imponible_ir2_11": 2738488.06,
-      "impuesto_liquidado_ir2_12": 739391.78,
-      "retenciones_623_ir2_14": 132444.90,
-      "diferencia_pagar_ir2_23": 606946.88,
-      "autorizacion_pago_ir2": 488227.42,
-      "activos_imponibles_act_34": 5323482.74,
-      "impuesto_activos_1pct_act_39": 53234.83,
-      "crs_ingresos_brutos_1": 30290450.13,
-      "crs_liquidado_2": 90000.00,
-      "crs_pago_computable_5": 118719.38,
-      "crs_nuevo_saldo_favor_7": 28719.38,
-  }
-  return meta_det, df_filtrado, df_montos_det, anexos_resumen
-
-
-@registrar_y_proteger_funcion_aprobada(modulo="CONCILIACION_ESTADOS")
-def calcular_conciliacion_y_estados(df_cuentas: pd.DataFrame):
-  df_sit = df_cuentas[
-      df_cuentas["Estado_Destino"] == "Estado de Situación (Anexo A1)"
-  ].copy()
-  df_res = df_cuentas[
-      df_cuentas["Estado_Destino"] == "Estado de Resultados (Anexo B1)"
-  ].copy()
-
-  act_corr = df_sit[df_sit["Seccion"] == "Activo Corriente"]["Monto"].sum()
-  act_no_corr = df_sit[
-      df_sit["Codigo"].isin(["A1-2.3", "A1-4.1", "A1-4.2", "A1-5.3"])
-  ]["Monto"].sum()
-  total_activos = act_corr + act_no_corr
-
-  pas_a1 = df_sit[df_sit["Seccion"] == "Pasivo Corriente"]["Monto"].sum()
-  pat_a1 = df_sit[df_sit["Seccion"] == "Patrimonio"]["Monto"].sum()
-  total_pas_pat_a1 = pas_a1 + pat_a1
-
-  pas_conc_ref = 11301607.90
-  pat_conc_ref = -4883502.11
-  total_conc_ref = pas_conc_ref + pat_conc_ref
-
-  ingresos_netos = df_res[df_res["Seccion"] == "Ingresos"]["Monto"].sum()
-  costos_gastos = df_res[df_res["Seccion"] == "Costos y Gastos"]["Monto"].sum()
-  isr_liq = df_res[df_res["Seccion"] == "Impuestos"]["Monto"].sum()
-  utilidad_antes_isr = ingresos_netos - costos_gastos
-  utilidad_neta_despues_isr = utilidad_antes_isr - isr_liq
-
-  resumen = {
-      "total_activos": total_activos,
-      "pasivos_a1": pas_a1,
-      "patrimonio_a1": pat_a1,
-      "total_pas_pat_a1": total_pas_pat_a1,
-      "diferencia_a1": total_activos - total_pas_pat_a1,
-      "pasivos_conc_ref": pas_conc_ref,
-      "patrimonio_conc_ref": pat_conc_ref,
-      "total_conc_ref": total_conc_ref,
-      "diferencia_conc_ref": total_activos - total_conc_ref,
-      "ingresos_netos": ingresos_netos,
-      "costos_gastos": costos_gastos,
-      "utilidad_antes_isr": utilidad_antes_isr,
-      "isr_liquidado": isr_liq,
-      "utilidad_neta_despues_isr": utilidad_neta_despues_isr,
-  }
-  return df_sit, df_res, resumen
-
-
-# ---------------------------------------------------------------------------
-# EXPORTACIÓN A EXCEL (.xlsx) Y WORD (.docx)
-# ---------------------------------------------------------------------------
-@registrar_y_proteger_funcion_aprobada(modulo="EXPORT_EXCEL")
-def generar_excel_completo(
-    meta: dict,
-    df_sit: pd.DataFrame,
-    df_res: pd.DataFrame,
-    df_notas: pd.DataFrame,
-    df_niif: pd.DataFrame,
-    anexos: dict,
-) -> io.BytesIO:
-  wb = openpyxl.Workbook()
-  ws1 = wb.active
-  ws1.title = "1_Estado_Situacion_A1"
-
-  hdr_fill = PatternFill(
-      start_color="1B365D", end_color="1B365D", fill_type="solid"
-  )
-  hdr_font = Font(color="FFFFFF", bold=True, size=11)
-  borde = Border(
-      left=Side(style="thin"),
-      right=Side(style="thin"),
-      top=Side(style="thin"),
-      bottom=Side(style="thin"),
-  )
-
-  ws1["A1"] = f"ESTADO DE SITUACIÓN (ANEXO A1) — {meta['razon_social']}"
-  ws1["A1"].font = Font(bold=True, size=13, color="1B365D")
-  ws1["A2"] = f"RNC: {meta['rnc']} | Período Fiscal: {meta['periodo']}"
-
-  cols_s = [
-      "Sección",
-      "Código",
-      "Cuenta",
-      "Casilla / Ref.",
-      "Nota",
-      "Monto (RD$)",
-  ]
-  for j, h in enumerate(cols_s, 1):
-    c = ws1.cell(row=4, column=j, value=h)
-    c.fill = hdr_fill
-    c.font = hdr_font
-    c.alignment = Alignment(horizontal="center")
-    c.border = borde
-
-  for i, (_, r) in enumerate(df_sit.iterrows(), 5):
-    ws1.cell(row=i, column=1, value=r["Seccion"]).border = borde
-    ws1.cell(row=i, column=2, value=r["Codigo"]).border = borde
-    ws1.cell(row=i, column=3, value=r["Cuenta"]).border = borde
-    ws1.cell(row=i, column=4, value=r["Casilla_Ref"]).border = borde
-    ws1.cell(row=i, column=5, value=r.get("Nota_Ref", "")).border = borde
-    cv = ws1.cell(row=i, column=6, value=float(r["Monto"] or 0.0))
-    cv.number_format = "#,##0.00"
-    cv.border = borde
-
-  ws2 = wb.create_sheet("2_Estado_Resultados_B1")
-  ws2["A1"] = f"ESTADO DE RESULTADOS (ANEXO B1) — {meta['razon_social']}"
-  ws2["A1"].font = Font(bold=True, size=13, color="1B365D")
-  for j, h in enumerate(cols_s, 1):
-    c = ws2.cell(row=3, column=j, value=h)
-    c.fill = hdr_fill
-    c.font = hdr_font
-    c.border = borde
-  for i, (_, r) in enumerate(df_res.iterrows(), 4):
-    ws2.cell(row=i, column=1, value=r["Seccion"]).border = borde
-    ws2.cell(row=i, column=2, value=r["Codigo"]).border = borde
-    ws2.cell(row=i, column=3, value=r["Cuenta"]).border = borde
-    ws2.cell(row=i, column=4, value=r["Casilla_Ref"]).border = borde
-    ws2.cell(row=i, column=5, value=r.get("Nota_Ref", "")).border = borde
-    cv = ws2.cell(row=i, column=6, value=float(r["Monto"] or 0.0))
-    cv.number_format = "#,##0.00"
-    cv.border = borde
-
-  ws3 = wb.create_sheet("3_Notas_EEFF")
-  ws3["A1"] = "NOTAS A LOS ESTADOS FINANCIEROS"
-  ws3["A1"].font = Font(bold=True, size=13, color="1B365D")
-  if df_notas is not None and not df_notas.empty:
-    n_cols = [
-        "codigo_nota",
-        "titulo_nota",
-        "cuentas_vinculadas",
-        "contenido_nota",
-        "saldo_neto",
-        "diferencia",
-    ]
-    for j, h in enumerate(n_cols, 1):
-      ws3.cell(row=3, column=j, value=h).font = Font(bold=True)
-    for i, (_, r) in enumerate(df_notas.iterrows(), 4):
-      for j, h in enumerate(n_cols, 1):
-        cell = ws3.cell(row=i, column=j, value=r.get(h, ""))
-        if h in ("saldo_neto", "diferencia"):
-          cell.number_format = "#,##0.00"
-
-  ws4 = wb.create_sheet("4_Catalogo_NIIF")
-  ws4["A1"] = "CATÁLOGO MAESTRO NIIF / NIC Y AUXILIARES REQUERIDOS"
-  ws4["A1"].font = Font(bold=True, size=13, color="1B365D")
-  if df_niif is not None and not df_niif.empty:
-    c_cols = [
-        "codigo_cuenta",
-        "nombre_cuenta",
-        "rubro_principal",
-        "norma_niif_aplicable",
-        "tipo_auxiliar_requerido",
-        "saldo_actual",
-    ]
-    for j, h in enumerate(c_cols, 1):
-      ws4.cell(row=3, column=j, value=h).font = Font(bold=True)
-    for i, (_, r) in enumerate(df_niif.iterrows(), 4):
-      for j, h in enumerate(c_cols, 1):
-        cell = ws4.cell(row=i, column=j, value=r.get(h, ""))
-        if h == "saldo_actual":
-          cell.number_format = "#,##0.00"
-
-  ws5 = wb.create_sheet("5_Anexos_DGII")
-  ws5["A1"] = "RESUMEN FISCAL IR-2 / A1 / B1 / D / D2 / E / G / J / ACT / CRS"
-  ws5["A1"].font = Font(bold=True, size=13, color="1B365D")
-  for idx_k, (k_name, v_val) in enumerate(anexos.items(), 3):
-    ws5.cell(row=idx_k, column=1, value=k_name).font = Font(bold=True)
-    cv = ws5.cell(row=idx_k, column=2, value=float(v_val or 0.0))
-    cv.number_format = "#,##0.00"
-
-  for ws in wb.worksheets:
-    for col in ws.columns:
-      max_len = max((len(str(cell.value or "")) for cell in col), default=12)
-      ws.column_dimensions[col[0].column_letter].width = min(max_len + 5, 58)
-
-  buf = io.BytesIO()
-  wb.save(buf)
-  buf.seek(0)
-  return buf
-
-
-@registrar_y_proteger_funcion_aprobada(modulo="EXPORT_WORD")
-def generar_word_completo(
-    meta: dict,
-    df_sit: pd.DataFrame,
-    df_res: pd.DataFrame,
-    df_notas: pd.DataFrame,
-    modelo_key: str,
-) -> io.BytesIO:
-  doc = Document()
-  doc.styles["Normal"].font.name = "Arial"
-  doc.styles["Normal"].font.size = Pt(10.5)
-
-  p_port = doc.add_paragraph()
-  p_port.alignment = WD_ALIGN_PARAGRAPH.CENTER
-  r1 = p_port.add_run(f"\n\n{meta['razon_social'].upper()}\n")
-  r1.bold = True
-  r1.font.size = Pt(16)
-  r1.font.color.rgb = RGBColor(27, 54, 93)
-  p_port.add_run(f"RNC: {meta['rnc']}\n\n\n").bold = True
-  p_port.add_run(
-      "INFORME DE LOS AUDITORES INDEPENDIENTES,\nESTADOS FINANCIEROS (ANEXOS"
-      " A1 Y B1) Y NOTAS\n\n"
-  ).bold = True
-  p_port.add_run(
-      f"Período Fiscal: {meta['periodo']} | Expresado en Pesos Dominicanos"
-      " (RD$)\n\n\n\n"
-  )
-  p_port.add_run(
-      f"Auditor CPA: {meta['cpa_nombre']} | Exequátur:"
-      f" {meta['cpa_exequatur']} | ICPARD: {meta['cpa_icpard']}\n"
-      f"{meta['firma_auditoria']}"
-  ).bold = True
-  doc.add_page_break()
-
-  doc.add_heading("INFORME DE LOS AUDITORES INDEPENDIENTES", level=1)
-  doc.add_paragraph(
-      f"Modelo seleccionado: {MODELOS_INFORME_ICPARD.get(modelo_key, modelo_key)}"
-  )
-  doc.add_paragraph(
-      f"Hemos auditado los estados financieros adjuntos de {meta['razon_social']}"
-      f" (RNC: {meta['rnc']}) al período {meta['periodo']}, que comprenden el"
-      " Estado de Situación Financiera (Anexo A1) y el Estado de Resultados"
-      " (Anexo B1), junto con sus notas explicativas, conciliados con la"
-      " Declaración Jurada IR-2 y anexos presentados ante la DGII."
-  )
-  doc.add_page_break()
-
-  def _tabla_estado(titulo, df_sub):
-    doc.add_heading(titulo, level=2)
-    tbl = doc.add_table(rows=1, cols=5)
-    tbl.style = "Table Grid"
-    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    hdr = tbl.rows[0].cells
-    hdr[0].text = "Código"
-    hdr[1].text = "Cuenta"
-    hdr[2].text = "Ref. Casilla"
-    hdr[3].text = "Nota"
-    hdr[4].text = "Monto (RD$)"
-    tot = 0.0
-    for _, r in df_sub.iterrows():
-      c = tbl.add_row().cells
-      c[0].text = str(r["Codigo"])
-      c[1].text = str(r["Cuenta"])
-      c[2].text = str(r["Casilla_Ref"])
-      c[3].text = str(r.get("Nota_Ref", ""))
-      val = float(r["Monto"] or 0.0)
-      tot += val
-      c[4].text = f"{val:,.2f}"
-      c[4].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    rt = tbl.add_row().cells
-    rt[1].text = f"TOTAL / NETO — {titulo}"
-    rt[4].text = f"{tot:,.2f}"
-    rt[4].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    doc.add_paragraph("")
-
-  _tabla_estado("Estado de Situación — Activos (Anexo A1)", df_sit[df_sit["Seccion"].str.contains("Activo", na=False)])
-  _tabla_estado("Estado de Situación — Pasivos y Patrimonio (Anexo A1)", df_sit[~df_sit["Seccion"].str.contains("Activo", na=False)])
-  doc.add_page_break()
-  _tabla_estado("Estado de Resultados (Anexo B1)", df_res)
-
-  doc.add_page_break()
-  doc.add_heading("NOTAS A LOS ESTADOS FINANCIEROS", level=1)
-  if df_notas is not None and not df_notas.empty:
-    for _, nr in df_notas.iterrows():
-      doc.add_heading(
-          f"{nr['codigo_nota']} — {nr['titulo_nota']} (Saldo Neto: RD$"
-          f" {float(nr['saldo_neto'] or 0.0):,.2f})",
-          level=2,
-      )
-      doc.add_paragraph(
-          f"Cuentas/Casillas: {nr['cuentas_vinculadas']} | Diferencia: RD$"
-          f" {float(nr['diferencia'] or 0.0):,.2f}"
-      )
-      doc.add_paragraph(str(nr.get("contenido_nota", "")))
-
-  out = io.BytesIO()
-  doc.save(out)
-  out.seek(0)
-  return out
-
-
-# ---------------------------------------------------------------------------
-# INTERFAZ PRINCIPAL (FULL APP)
-# ---------------------------------------------------------------------------
-if "df_cuentas" not in st.session_state:
-  st.session_state["df_cuentas"] = pd.DataFrame(CATALOGO_DEJA_REAL)
-if "df_montos_det" not in st.session_state:
-  st.session_state["df_montos_det"] = pd.DataFrame(
-      columns=["Concepto_Detectado", "Monto_RD", "Linea_Origen"]
-  )
-if "anexos_fiscales" not in st.session_state:
-  st.session_state["anexos_fiscales"] = {
-      "ingresos_netos_b1": 30290450.13,
-      "beneficio_antes_imp_ir2_b1": 4478864.93,
-      "perdidas_compensadas_ir2_8_e": 1740376.87,
-      "renta_neta_imponible_ir2_11": 2738488.06,
-      "impuesto_liquidado_ir2_12": 739391.78,
-      "retenciones_623_ir2_14": 132444.90,
-      "diferencia_pagar_ir2_23": 606946.88,
-      "autorizacion_pago_ir2": 488227.42,
-      "activos_imponibles_act_34": 5323482.74,
-      "impuesto_activos_1pct_act_39": 53234.83,
-      "crs_ingresos_brutos_1": 30290450.13,
-      "crs_liquidado_2": 90000.00,
-  }
-
-with st.sidebar:
-  st.header("🏢 Entidad y Credenciales CPA")
-  rnc_in = st.text_input(
-      "RNC / Cédula", value=st.session_state.get("rnc", "131224385")
-  )
-  razon_in = st.text_input(
-      "Razón Social / Nombre",
-      value=st.session_state.get("razon_social", "DEJA INDUSTRIAL EIRL"),
-  )
-  periodo_in = st.text_input(
-      "Período Fiscal (AAAAMM)", value=st.session_state.get("periodo", "202609")
-  )
-  modelo_sel = st.selectbox(
-      "Modelo de Informe (ICPARD / NIA)",
-      options=list(MODELOS_INFORME_ICPARD.keys()),
-      index=list(MODELOS_INFORME_ICPARD.keys()).index(
-          st.session_state.get("modelo_informe", "03_PRIVADAS_IMAGEN_FIEL")
-      ),
-      format_func=lambda k: MODELOS_INFORME_ICPARD[k],
-  )
-  st.session_state["modelo_informe"] = modelo_sel
-
-  st.divider()
-  cpa_nombre = st.text_input(
-      "Nombre del Contador / Socio Encargo",
-      value=st.session_state.get(
-          "cpa_nombre", "Lic. Pedro Aníbal Baldera Rondón"
-      ),
-  )
-  cpa_exequatur = st.text_input(
-      "Número de Exequátur",
-      value=st.session_state.get("cpa_exequatur", "260-02"),
-  )
-  cpa_icpard = st.text_input(
-      "Código Registro ICPARD", value=st.session_state.get("cpa_icpard", "9545")
-  )
-  firma_aud = st.text_input(
-      "Firma de Auditoría",
-      value=st.session_state.get(
-          "firma_auditoria", "Baldera Santos y Asociados, SRL"
-      ),
-  )
-
-  with st.expander(
-      "🔒 Configuración Privada (Oculta en Pantallas Públicas)", expanded=False
-  ):
-    with get_db_connection() as conn_p:
-      row_p = conn_p.execute(
-          "SELECT cedula_privada, celular_privado, cuenta_bancaria_privada"
-          " FROM configuracion_privada_cpa WHERE id = 1"
-      ).fetchone()
-    ced_p = st.text_input(
-        "Cédula (Privada)",
-        value=row_p["cedula_privada"] if row_p else "",
-        type="password",
-    )
-    cel_p = st.text_input(
-        "Celular (Privado)",
-        value=row_p["celular_privado"] if row_p else "",
-        type="password",
-    )
-    cta_p = st.text_input(
-        "Cuenta Bancaria (Privada)",
-        value=row_p["cuenta_bancaria_privada"] if row_p else "",
-        type="password",
-    )
-    if st.button("Guardar Configuración Privada"):
-      with get_db_connection() as conn_p:
-        conn_p.execute(
-            """
-                    UPDATE configuracion_privada_cpa
-                    SET cedula_privada = ?, celular_privado = ?, cuenta_bancaria_privada = ?,
-                        actualizado_en = CURRENT_TIMESTAMP
-                    WHERE id = 1
-                    """,
-            (ced_p, cel_p, cta_p),
+        bloque_nia720 = (
+            "Para los casos en donde la entidad no exista Otra información que acompañe los estados financieros, "
+            "la sección de Otra Información no será requerida en el informe del auditor externo."
         )
-        conn_p.commit()
-      st.success("Configuración privada actualizada.")
 
-st.title(
-    "📊 BASA Full App — Auditoría, IR-2, Anexo A1/B1, Catálogo NIIF y Notas"
-)
+    fecha_hoy = datetime.now().strftime("%d/%m/%Y")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "1️⃣ Carga Múltiple (Montos >= 0.01)",
-    "2️⃣ Estado Situación (A1) y Resultados (B1)",
-    "3️⃣ Catálogo Maestro NIIF (1101–2204)",
-    "4️⃣ Notas a los EEFF (Editar / Borrar)",
-    "5️⃣ Cuadre Integral, Exportar e Historial",
+    return f"""REPORTE DE DICTAMEN FINAL
+Modelo de Informe de los Auditores Independientes
+[para Estados Financieros Consolidados de Entidades Cotizadas / Listadas / Por el momento Sociedades S. A.]
+(Opinión no modificada / Sin Salvedades / Limpia)
+
+Informe de los Auditores Independientes
+
+A los Accionistas y/o [Consejo de Administración o denominación similar] de “{empresa}” (RNC: {rnc})
+
+Opinión
+Hemos auditado los estados financieros consolidados de “{empresa}”(Entidad) y sus dependientes (el Grupo), que comprenden el balance general consolidado al {fecha_cierre_texto} (Período {periodo_actual}), y los estados de resultados global consolidado, cambios en el patrimonio neto consolidado y flujos de efectivo consolidados correspondientes al año terminado en esa fecha, así como las notas explicativas a los estados financieros que incluyen un resumen de las políticas contables significativas.
+En nuestra opinión, los estados financieros consolidados adjuntos presentan razonablemente, en todos los aspectos materiales, la situación financiera consolidada de “{empresa}” y sus dependientes (el grupo) al {fecha_cierre_texto} (Total Activos: RD$ {m_act['total_activos']:,.2f}; Total Pasivos: RD$ {m_act['total_pasivos']:,.2f}; Patrimonio Neto: RD$ {patrimonio_total_calc:,.2f}), su desempeño financiero consolidados (Ingresos Operacionales: RD$ {m_act['ingresos']:,.2f}; Utilidad Contable: RD$ {m_act['utilidad_contable']:,.2f}; Renta Neta Imponible IR-2: RD$ {m_act['renta_neta_imponible']:,.2f}) y sus flujos de efectivo consolidados por el año terminado en dicha fecha, de acuerdo con las [Normas Internacionales de Información Financiera].
+
+Fundamento de la opinión
+Hemos llevado a cabo nuestra auditoría de acuerdo con las Normas Internacionales de Auditoría modificadas por el Instituto de Contadores Públicos Autorizados de la República Dominicana (ICPARD). Nuestras responsabilidades bajo estas normas se describen más adelante en la sección ”Responsabilidades del auditor en relación con la auditoría de los estados financieros Consolidados” de nuestro informe. Somos independientes del grupo de acuerdo con el Código de Ética para Profesionales de la Contabilidad del Consejo de Normas Internacionales de Ética para Contadores (Código de Ética del IESBA) junto con los requerimientos de ética que son aplicables a nuestra auditoría de los estados financieros en la República Dominicana emitidos por el ICPARD. Hemos cumplido con las demás responsabilidades éticas de conformidad con esos requerimientos y el Código de Ética del IESBA. Consideramos que la evidencia de auditoría que hemos obtenido es suficiente y adecuada para proporcionar una base para nuestra opinión.
+
+Asuntos Claves de la Auditoria
+(En los casos de entidades de intermediación financiera, véase Circular SIB 002-17)
+Los asuntos clave de auditoría son aquellos asuntos que, a nuestro juicio profesional, fueron de mayor importancia en nuestra auditoría de los estados financieros del período actual. Estos asuntos han sido tratados en el contexto de la auditoría de los estados financieros en su conjunto, y en la formación de nuestra opinión de auditoría sobre estos, y no expresamos una opinión por separado sobre esos asuntos.
+Descripción del asunto: {asunto_desc}
+Explicación del por qué el auditor consideró el asunto como de mayor importancia en la auditoría: {asunto_just}
+Descripción de como este asunto fue tratado en la auditoría: {asunto_trat}
+
+Otra Información
+Ver Anexo no. 1 relacionado a la Resolución 23-02-2017 Acta no. 12-2016-2018 “Aplicación de la NIA 720 (Revisada) Responsabilidades del Auditor con respecto a la Otra Información”
+
+Responsabilidades de la administración y de los responsables de gobierno corporativo en relación con los estados financieros Consolidados
+La administración del grupo es responsable de la preparación y presentación razonable de los estados financieros consolidados de conformidad con las Normas Internacionales de Información Financiera, y del control interno que la administración considere necesario para permitir la preparación de estados financieros libres de errores materiales debido a fraude o error.
+En la preparación de los estados financieros consolidados, la administración es responsable de evaluar la capacidad del grupo para continuar como un negocio en marcha revelando, según corresponda, los asuntos relacionados con negocio en marcha y utilizando la base contable de negocio en marcha, salvo que la administración tenga la intención de liquidar el grupo o cesar sus operaciones, o bien no exista otra alternativa más realista que hacerlo.
+Los responsables del gobierno corporativo de la entidad son responsables de supervisar el proceso de presentación de los informes financieros consolidados del grupo.
+
+Responsabilidades del auditor en relación con la auditoría de los estados financieros Consolidados
+Nuestros objetivos son obtener una seguridad razonable de que los estados financieros consolidados en su conjunto están libres de errores materiales, debido a fraude o error, y emitir un informe de auditoría que contiene nuestra opinión. Una seguridad razonable es un alto grado de seguridad, pero no garantiza que una auditoría realizada de acuerdo con las Normas Internacionales de Auditoría modificadas por el ICPARD siempre detecte un error material cuando existe. Los errores pueden deberse a fraude o error y se consideran materiales si, individualmente o de forma agregada, podría esperarse razonablemente que influyan en las decisiones económicas que los usuarios toman basándose en los estados financieros consolidados.
+Como parte de una auditoría de acuerdo con las Normas Internacionales de Auditoría modificadas por el ICPARD, aplicamos nuestro juicio profesional y mantenemos una actitud de escepticismo profesional durante toda la auditoría. También:
+Identificamos y evaluamos los riesgos de errores materiales en los estados financieros consolidados, debido a fraude o error, diseñamos y realizamos procedimientos de auditoría para responder a esos riesgos y obtenemos evidencia de auditoría suficiente y adecuada para proporcionar una base para nuestra opinión. El riesgo de no detectar un error material resultante de un fraude es más elevado que en el caso que resulte de un error, ya que el fraude puede implicar colusión, falsificación, omisiones deliberadas, manifestaciones intencionalmente erróneas o anulación del control interno.
+Obtenemos un entendimiento del control interno relevante para la auditoría con el fin de diseñar procedimientos de auditoría que sean apropiados en las circunstancias, pero no con el propósito de expresar una opinión sobre la efectividad del control interno del grupo.
+Evaluamos lo adecuado de las políticas contables utilizadas y la razonabilidad de las estimaciones contables y revelaciones relacionadas efectuadas por la administración.
+Concluimos sobre el uso adecuado por la administración del principio contable de negocio en marcha y, en base a la evidencia de auditoría obtenida, concluimos sobre si existe o no una incertidumbre material relacionada con hechos o condiciones que puedan generar una duda significativa sobre la capacidad del grupo para continuar como negocio en marcha. Si llegamos a la conclusión de que existe una incertidumbre material, se requiere que llamemos la atención en nuestro informe de auditoría sobre las correspondientes revelaciones en los estados financieros consolidados o, si tales revelaciones no son adecuadas, que expresemos una opinión modificada. Nuestras conclusiones se basan en la evidencia de auditoría obtenida hasta la fecha de nuestro informe de auditoría. Sin embargo, hechos o condiciones futuras pueden ser causa de que el Grupo no pueda continuar como un negocio en marcha.
+Evaluamos la presentación general, la estructura y el contenido de los estados financieros consolidados, incluyendo las revelaciones, y si los estados financieros consolidados representan las transacciones y los hechos subyacentes de una forma que logren una presentación razonable.
+Obtenemos evidencia suficiente y adecuada en relación con la información financiera de las entidades o actividades empresariales dentro del grupo para expresar una opinión sobre los estados financieros consolidados. Somos responsables de la dirección, supervisión y realización de la auditoría del grupo. Somos los únicos responsables de nuestra opinión de auditoría.
+Nos comunicamos con los responsables del gobierno corporativo de la Entidad en relación con, entre otros asuntos, el alcance y la oportunidad de la auditoría planificados y los hallazgos de auditoría significativos, así como cualquier deficiencia significativa en el control interno que identificamos durante nuestra auditoría.
+También proporcionamos a los responsables del gobierno de la entidad una declaración de que hemos cumplido con los requerimientos de ética aplicables en relación con la independencia, y hemos comunicado todas las relaciones y demás asuntos de los que se puede razonablemente esperar que puedan afectar nuestra independencia y, cuando sea aplicable, las salvaguardas correspondientes.
+De los asuntos comunicados a los responsables del gobierno de la entidad, determinamos aquellos asuntos que eran de mayor importancia en la auditoría de los estados financieros del período actual y que, por lo tanto, son los asuntos clave de auditoría. Describimos esos asuntos en nuestro informe de auditoría a menos que las disposiciones legales o reglamentarias prohíban la divulgación pública del asunto, o cuando, en circunstancias extremadamente poco frecuentes, determinemos que un asunto no debería ser comunicado en nuestro informe porque cabe razonablemente esperar que las consecuencias adversas de hacerlo superarían los beneficios de interés público de dicha comunicación.
+
+El socio del encargo de la auditoría que origina este informe de auditoría emitido por un auditor independiente es {socio_encargo} (Registro ICPARD: {registro_icpard}).
+
+BALDERA SANTOS Y ASOCIADOS, SRL (BASA)
+Fecha: {fecha_hoy}
+Dirección: {direccion_firma}
+
+ANEXO 1:
+De acuerdo con la resolución 23-02-2017 Acta no. 12-2016-2018 “Aplicación de la NIA 720 (Revisada) Responsabilidades del Auditor con respecto a Otra Información” del ICPARD que resuelve diferir la aplicación de esta NIA para las auditorias de estados financieros correspondientes a periodos terminados a partir del 31 de diciembre de 2017 y cuya aplicación según su artículo segundo es considerada impostergable, tenemos a bien comunicarle a esta superintendencia que los informes presentados por los auditores externos de las entidades de intermediación financiera estar en consonancia con las Normas Internacionales de Auditoría deberán contener en su contenido los siguientes párrafos según sea el caso.
+
+{bloque_nia720}
+
+Obsérvese que, el auditor para dar cumplimiento a las Normas Internacionales de Auditoria NIA 720, en los casos de determinar una incorrección material (error en la otra información vs los estados financieros) deberá describir sus conclusiones al respecto.
+"""
+
+def generar_informe_texto(empresa, rnc, periodo_actual, periodo_previo, m_act, m_prev=None, dictamen_final_txt=None):
+    fecha_hoy = datetime.now().strftime("%d/%m/%Y")
+    lineas = [
+        "================================================================================",
+        "BALDERA SANTOS Y ASOCIADOS, SRL (BASA)",
+        "REPORTE DE DICTAMEN FINAL, AUDITORÍA FINANCIERA Y CUMPLIMIENTO TRIBUTARIO (IR-2)",
+        "================================================================================",
+        f"Fecha de Emisión: {fecha_hoy}",
+        f"Entidad Auditada: {empresa} | RNC: {rnc}",
+        f"Período Principal Evaluado: {periodo_actual}" + (f" vs. Período Comparativo: {periodo_previo}" if m_prev else " (Informe Individual)"),
+        "Firma Responsable: Lic. Pedro Baldera Rondón, CPA, AFA",
+        "--------------------------------------------------------------------------------",
+        "",
+        "1. RESUMEN EJECUTIVO DE SITUACIÓN FINANCIERA Y RESULTADOS:",
+        f"   - Total Activos ({periodo_actual}): RD$ {m_act['total_activos']:,.2f}" + (f" | ({periodo_previo}): RD$ {m_prev['total_activos']:,.2f}" if m_prev else ""),
+        f"   - Total Pasivos ({periodo_actual}): RD$ {m_act['total_pasivos']:,.2f}" + (f" | ({periodo_previo}): RD$ {m_prev['total_pasivos']:,.2f}" if m_prev else ""),
+        f"   - Patrimonio Base ({periodo_actual}): RD$ {m_act['patrimonio_base']:,.2f}" + (f" | ({periodo_previo}): RD$ {m_prev['patrimonio_base']:,.2f}" if m_prev else ""),
+        f"   - Ingresos Brutos ({periodo_actual}): RD$ {m_act['ingresos']:,.2f}" + (f" | ({periodo_previo}): RD$ {m_prev['ingresos']:,.2f}" if m_prev else ""),
+        f"   - Utilidad Neta Contable ({periodo_actual}): RD$ {m_act['utilidad_contable']:,.2f}" + (f" | ({periodo_previo}): RD$ {m_prev['utilidad_contable']:,.2f}" if m_prev else ""),
+        "",
+        "2. DETERMINACIÓN FISCAL DECLARACIÓN JURADA IR-2:",
+        f"   - Renta Neta Imponible: RD$ {m_act['renta_neta_imponible']:,.2f}",
+        f"   - Impuesto Sobre la Renta (ISR) Liquidado: RD$ {m_act['isr_liquidado']:,.2f}",
+        f"   - Impuesto a los Activos Liquidado: RD$ {m_act['impuesto_activos']:,.2f}",
+        f"   - Impuesto Determinado: RD$ {m_act['impuesto_determinado']:,.2f}",
+        f"   - Diferencia a Pagar / (Saldo a Favor): RD$ {m_act['saldo_pagar_favor']:,.2f}",
+        ""
+    ]
+    if m_prev:
+        var_ing = m_act["ingresos"] - m_prev["ingresos"]
+        pct_ing = ((var_ing / m_prev["ingresos"]) * 100) if m_prev["ingresos"] != 0 else 100.0
+        var_act = m_act["total_activos"] - m_prev["total_activos"]
+        pct_act = ((var_act / m_prev["total_activos"]) * 100) if m_prev["total_activos"] != 0 else 100.0
+        lineas.extend([
+            f"3. ANÁLISIS DE VARIACIONES INTERANUALES ({periodo_previo} vs {periodo_actual}):",
+            f"   - Variación en Ingresos: RD$ {var_ing:,.2f} ({pct_ing:+.2f}%)",
+            f"   - Variación en Activos Totales: RD$ {var_act:,.2f} ({pct_act:+.2f}%)",
+            ""
+        ])
+    if dictamen_final_txt:
+        lineas.extend([
+            "================================================================================",
+            dictamen_final_txt,
+            ""
+        ])
+    lineas.append("================================================================================")
+    return "\n".join(lineas)
+
+def generar_excel_multiperiodo(periodos_dict, empresa, rnc, periodo_act, periodo_prev, tasa_isr, tasa_activos, params_dict, informe_txt):
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        for anio, df_p in sorted(periodos_dict.items()):
+            df_p.to_excel(writer, sheet_name=f"Balanza_{anio}", index=False)
+            p_cfg = params_dict.get(anio, {"anticipos": 0.0, "retenciones": 0.0})
+            m_p = calcular_metricas_periodo(df_p, tasa_isr, tasa_activos, p_cfg["anticipos"], p_cfg["retenciones"])
+            ir2_p = construir_tabla_ir2(m_p, tasa_isr, tasa_activos)
+            df_ir2_p = pd.DataFrame(list(ir2_p.items()), columns=["Concepto IR-2", f"Monto {anio} (RD$)"])
+            df_ir2_p.to_excel(writer, sheet_name=f"IR2_{anio}", index=False)
+
+        if periodo_prev in periodos_dict and periodo_act in periodos_dict:
+            df_a = periodos_dict[periodo_act][["codigo", "cuenta", "categoria", "anexo_ir2", "saldo_final"]].rename(
+                columns={"saldo_final": f"Saldo_{periodo_act}"}
+            )
+            df_b = periodos_dict[periodo_prev][["codigo", "saldo_final"]].rename(
+                columns={"saldo_final": f"Saldo_{periodo_prev}"}
+            )
+            df_comp = pd.merge(df_a, df_b, on="codigo")
+            df_comp["Variacion_RD$"] = df_comp[f"Saldo_{periodo_act}"] - df_comp[f"Saldo_{periodo_prev}"]
+            df_comp["Variacion_%"] = np.where(
+                df_comp[f"Saldo_{periodo_prev}"] != 0,
+                (df_comp["Variacion_RD$"] / df_comp[f"Saldo_{periodo_prev}"]) * 100.0,
+                np.where(df_comp[f"Saldo_{periodo_act}"] != 0, 100.0, 0.0)
+            )
+            df_comp.to_excel(writer, sheet_name=f"Comparativo_{periodo_prev}_vs_{periodo_act}", index=False)
+
+        df_inf = pd.DataFrame({"Reporte_Dictamen_Final_BASA": informe_txt.splitlines()})
+        df_inf.to_excel(writer, sheet_name="Reporte_Dictamen_Final", index=False)
+
+    return output.getvalue()
+
+# ==============================================================================
+# INICIALIZACIÓN DE ESTADO MULTI-PERÍODO EN SESIÓN
+# ==============================================================================
+if "periodos_data" not in st.session_state:
+    st.session_state.periodos_data = {
+        "2026": inicializar_balanza(),
+        "2025": inicializar_balanza(),
+        "2024": inicializar_balanza()
+    }
+
+if "periodos_params" not in st.session_state:
+    st.session_state.periodos_params = {
+        "2026": {"anticipos": 0.0, "retenciones": 0.0},
+        "2025": {"anticipos": 0.0, "retenciones": 0.0},
+        "2024": {"anticipos": 0.0, "retenciones": 0.0}
+    }
+
+if "historial_cargas" not in st.session_state:
+    st.session_state.historial_cargas = []
+
+# ==============================================================================
+# ENCABEZADO INSTITUCIONAL
+# ==============================================================================
+st.markdown("""
+<div class="basa-header">
+    <h2 style="margin:0;">BASA IR2 AUDIT SUITE | Estados Financieros, IR-2 y Reporte de Dictamen Final</h2>
+    <p style="margin:4px 0 0 0; font-size:14px;">
+        <strong>Baldera Santos y Asociados, SRL (BASA)</strong> &bull; Auditoría Forense, Contabilidad y Cumplimiento Tributario (Capacidad de Carga hasta 10 GB)<br>
+        <strong>Autor:</strong> Lic. Pedro Baldera Rondón, CPA, AFA &bull; <strong>Correo:</strong> licpedrobaldera@gmail.com
+    </p>
+</div>
+""", unsafe_allow_html=True)
+
+# ==============================================================================
+# BARRA LATERAL: CONFIGURACIÓN MULTI-PERÍODO Y PARÁMETROS FISCALES
+# ==============================================================================
+with st.sidebar:
+    st.header("1. Datos del Contribuyente")
+    empresa = st.text_input("Razón Social", value="Empresa Auditada, SRL")
+    rnc = st.text_input("RNC", value="1-30-00000-0")
+
+    st.divider()
+    st.header("2. Gestión de Múltiples Períodos")
+    nuevo_anio = st.text_input("Agregar nuevo año fiscal (ej. 2023, 2027)", value="")
+    if st.button("Crear / Inicializar Año en Cero"):
+        anio_limpio = nuevo_anio.strip()
+        if anio_limpio.isdigit() and len(anio_limpio) == 4:
+            if anio_limpio not in st.session_state.periodos_data:
+                st.session_state.periodos_data[anio_limpio] = inicializar_balanza()
+                st.session_state.periodos_params[anio_limpio] = {"anticipos": 0.0, "retenciones": 0.0}
+                st.success(f"Período {anio_limpio} creado con saldos en 0.00.")
+            else:
+                st.info(f"El período {anio_limpio} ya existe en el sistema.")
+        else:
+            st.warning("Ingrese un año válido de 4 dígitos (ej. 2023).")
+
+    anios_disponibles = sorted(list(st.session_state.periodos_data.keys()), reverse=True)
+    periodo_activo = st.selectbox("Período Principal de Trabajo", anios_disponibles, index=0)
+
+    anio_previo_sugerido = str(int(periodo_activo) - 1)
+    if anio_previo_sugerido not in st.session_state.periodos_data:
+        st.session_state.periodos_data[anio_previo_sugerido] = inicializar_balanza()
+        st.session_state.periodos_params[anio_previo_sugerido] = {"anticipos": 0.0, "retenciones": 0.0}
+        anios_disponibles = sorted(list(st.session_state.periodos_data.keys()), reverse=True)
+
+    opciones_comparacion = [a for a in anios_disponibles if a != periodo_activo]
+    idx_prev = opciones_comparacion.index(anio_previo_sugerido) if anio_previo_sugerido in opciones_comparacion else 0
+    periodo_comparativo = st.selectbox("Período Comparativo (Año Previo)", opciones_comparacion, index=idx_prev)
+
+    st.divider()
+    st.header(f"3. Parámetros Fiscales ({periodo_activo})")
+    tasa_isr = st.number_input("Tasa ISR Personas Jurídicas (%)", min_value=0.0, max_value=50.0, value=27.0, step=0.5)
+    tasa_activos = st.number_input("Tasa Impuesto a los Activos (%)", min_value=0.0, max_value=10.0, value=1.0, step=0.1)
+
+    ant_actual = st.number_input(
+        f"Anticipos ISR Pagados {periodo_activo} (RD$)",
+        min_value=0.0,
+        value=float(st.session_state.periodos_params[periodo_activo]["anticipos"]),
+        step=1000.0
+    )
+    ret_actual = st.number_input(
+        f"Retenciones 2% {periodo_activo} (RD$)",
+        min_value=0.0,
+        value=float(st.session_state.periodos_params[periodo_activo]["retenciones"]),
+        step=1000.0
+    )
+    st.session_state.periodos_params[periodo_activo] = {"anticipos": ant_actual, "retenciones": ret_actual}
+
+# ==============================================================================
+# PESTAÑAS PRINCIPALES DEL SISTEMA
+# ==============================================================================
+tab_carga, tab_balanza, tab_eeff, tab_ir2, tab_comp, tab_forense = st.tabs([
+    "0. Carga Digital (10 GB) / IR-2 ↔ EEFF",
+    f"1. Balanza ({periodo_activo})",
+    f"2. Estados Financieros ({periodo_activo})",
+    f"3. Liquidación IR-2 ({periodo_activo})",
+    f"4. Comparativo ({periodo_comparativo} vs {periodo_activo})",
+    "5. Reporte de Dictamen Final y Forense"
 ])
 
-with tab1:
-  st.subheader(
-      "Carga Simultánea de Múltiples Archivos (PDF, Excel, Word, CSV, TXT, IMG)"
-  )
-  archivos_multi = st.file_uploader(
-      "Selecciona uno o varios archivos simultáneamente",
-      type=["pdf", "xlsx", "xls", "csv", "docx", "txt", "png", "jpg", "jpeg"],
-      accept_multiple_files=True,
-  )
-  if archivos_multi and st.button(
-      "⚡ Procesar Todos los Archivos Seleccionados", type="primary"
-  ):
-    texto_total = ""
-    for f_obj in archivos_multi:
-      texto_total += extraer_texto_archivo_multiple(f_obj) + "\n"
-    meta_det, df_f, df_m_det, anexos_d = parsear_expediente_completo(
-        texto_total
-    )
-    st.session_state["rnc"] = meta_det["rnc"]
-    st.session_state["razon_social"] = meta_det["razon_social"]
-    st.session_state["periodo"] = meta_det["periodo"]
-    st.session_state["df_cuentas"] = df_f
-    st.session_state["df_montos_det"] = df_m_det
-    st.session_state["anexos_fiscales"] = anexos_d
-    st.success(
-        f"Procesados {len(archivos_multi)} archivo(s). Se detectaron"
-        f" {len(df_m_det)} montos con magnitud >= 0.01 RD$."
+# ==============================================================================
+# TAB 0: CENTRO DE CARGA UNIVERSAL (HASTA 10 GB) Y CONVERSIÓN BIDIRECCIONAL
+# ==============================================================================
+with tab_carga:
+    st.subheader("Centro de Carga Universal (Capacidad hasta 10 GB / 10,240 MB)")
+    st.info(
+        "Soporta carga múltiple de **PDF digital, PDF escaneado (imagen), Imágenes (PNG, JPG, TIFF, BMP, WEBP), "
+        "Excel (.xlsx/.xls) y CSV**. Permite alimentar el sistema desde **Estados Financieros Auditados** para llenar "
+        "el **IR-2** automáticamente, o cargar la **Declaración Jurada IR-2** para reconstruir los **Estados Auditados e Informe**."
     )
 
-  if not st.session_state["df_montos_det"].empty:
-    st.markdown("#### Montos Detectados con Magnitud >= 0.01 RD$")
+    col_up1, col_up2 = st.columns(2)
+
+    with col_up1:
+        st.markdown("### A. Cargar Estados Financieros / Balanza Auditada")
+        anio_destino_eeff = st.selectbox("Asignar Estados Auditados al Año:", anios_disponibles, index=anios_disponibles.index(periodo_activo), key="sel_eeff")
+        archivos_eeff = st.file_uploader(
+            "Subir Estados Auditados o Balanza (PDF, Imagen PDF, PNG, JPG, TIFF, XLSX, CSV)",
+            type=["pdf", "png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp", "xlsx", "xls", "csv"],
+            accept_multiple_files=True,
+            key="up_eeff"
+        )
+        if archivos_eeff and st.button("Procesar Estados Auditados -> Generar IR-2"):
+            df_acumulado = st.session_state.periodos_data[anio_destino_eeff].copy()
+            total_matches = 0
+            for arch in archivos_eeff:
+                if arch.name.lower().endswith((".xlsx", ".xls", ".csv")):
+                    df_up = pd.read_csv(arch) if arch.name.lower().endswith(".csv") else pd.read_excel(arch)
+                    req_cols = {"codigo", "saldo_inicial", "debitos", "creditos"}
+                    if req_cols.issubset(set(df_up.columns)):
+                        df_up["codigo"] = df_up["codigo"].astype(str)
+                        base = inicializar_balanza().drop(columns=["saldo_inicial", "debitos", "creditos"])
+                        df_acumulado = pd.merge(base, df_up[["codigo", "saldo_inicial", "debitos", "creditos"]], on="codigo", how="left").fillna(0.0)
+                        df_acumulado = calcular_saldos(df_acumulado)
+                        total_matches += len(df_up)
+                        metodo_usado = "Tabla Estructurada Exacta"
+                    else:
+                        txt, metodo_usado = extraer_texto_archivo(arch)
+                        df_parsed, m_cnt = parsear_montos_desde_texto(txt, modo="balanza")
+                        df_acumulado["debitos"] += df_parsed["debitos"]
+                        df_acumulado["creditos"] += df_parsed["creditos"]
+                        df_acumulado = calcular_saldos(df_acumulado)
+                        total_matches += m_cnt
+                else:
+                    txt, metodo_usado = extraer_texto_archivo(arch)
+                    df_parsed, m_cnt = parsear_montos_desde_texto(txt, modo="balanza")
+                    df_acumulado["debitos"] += df_parsed["debitos"]
+                    df_acumulado["creditos"] += df_parsed["creditos"]
+                    df_acumulado = calcular_saldos(df_acumulado)
+                    total_matches += m_cnt
+
+                st.session_state.historial_cargas.append({
+                    "Fecha": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "Tipo Documento": "Estados Financieros Auditados",
+                    "Año": anio_destino_eeff,
+                    "Archivo": arch.name,
+                    "Tamaño (MB)": round(arch.size / (1024 * 1024), 2),
+                    "Motor": metodo_usado
+                })
+
+            st.session_state.periodos_data[anio_destino_eeff] = df_acumulado
+            st.success(f"Estados Auditados procesados para {anio_destino_eeff} ({total_matches} partidas mapeadas). El formulario IR-2 ha sido llenado automáticamente.")
+
+    with col_up2:
+        st.markdown("### B. Cargar Declaración Jurada IR-2 (DGII)")
+        anio_destino_ir2 = st.selectbox("Asignar Declaración IR-2 al Año:", anios_disponibles, index=anios_disponibles.index(periodo_activo), key="sel_ir2")
+        archivos_ir2 = st.file_uploader(
+            "Subir Declaración Jurada IR-2 y Anexos A1/B1/G (PDF, Imagen PDF, PNG, JPG, TIFF, XLSX, CSV)",
+            type=["pdf", "png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp", "xlsx", "xls", "csv"],
+            accept_multiple_files=True,
+            key="up_ir2"
+        )
+        if archivos_ir2 and st.button("Procesar Declaración IR-2 -> Generar EEFF e Informe"):
+            df_acumulado = st.session_state.periodos_data[anio_destino_ir2].copy()
+            total_matches = 0
+            for arch in archivos_ir2:
+                txt, metodo_usado = extraer_texto_archivo(arch)
+                df_parsed, m_cnt = parsear_montos_desde_texto(txt, modo="ir2")
+                df_acumulado["debitos"] += df_parsed["debitos"]
+                df_acumulado["creditos"] += df_parsed["creditos"]
+                df_acumulado = calcular_saldos(df_acumulado)
+                total_matches += m_cnt
+
+                st.session_state.historial_cargas.append({
+                    "Fecha": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "Tipo Documento": "Declaración Jurada IR-2",
+                    "Año": anio_destino_ir2,
+                    "Archivo": arch.name,
+                    "Tamaño (MB)": round(arch.size / (1024 * 1024), 2),
+                    "Motor": metodo_usado
+                })
+
+            st.session_state.periodos_data[anio_destino_ir2] = df_acumulado
+            st.success(f"Declaración IR-2 procesada para {anio_destino_ir2} ({total_matches} casillas mapeadas). Estados Financieros e Informe listos.")
+
+    st.divider()
+    st.markdown("#### Bitácora de Documentos Digitales Cargados")
+    if st.session_state.historial_cargas:
+        st.dataframe(pd.DataFrame(st.session_state.historial_cargas), use_container_width=True, hide_index=True)
+    else:
+        st.caption("Aún no se han cargado archivos en esta sesión. También puede editar los saldos directamente en la pestaña '1. Balanza'.")
+
+# ==============================================================================
+# TAB 1: BALANZA DE COMPROBACIÓN EDITABLE DEL PERÍODO ACTIVO
+# ==============================================================================
+with tab_balanza:
+    st.subheader(f"Balanza de Comprobación Ajustada — Período {periodo_activo}")
+    st.caption("Si un año previo no tenía datos cargados, el sistema lo inicializa en 0.00 y lo actualiza al instante al editar o cargar archivos.")
+
+    edited_df = st.data_editor(
+        st.session_state.periodos_data[periodo_activo],
+        use_container_width=True,
+        num_rows="fixed",
+        disabled=["codigo", "cuenta", "categoria", "naturaleza", "anexo_ir2", "saldo_final"],
+        column_config={
+            "codigo": st.column_config.TextColumn("Código"),
+            "cuenta": st.column_config.TextColumn("Nombre de Cuenta"),
+            "categoria": st.column_config.TextColumn("Grupo Financiero"),
+            "naturaleza": st.column_config.TextColumn("Naturaleza"),
+            "anexo_ir2": st.column_config.TextColumn("Ref. IR-2"),
+            "saldo_inicial": st.column_config.NumberColumn("Saldo Inicial (RD$)", format="%.2f"),
+            "debitos": st.column_config.NumberColumn("Débitos (RD$)", format="%.2f"),
+            "creditos": st.column_config.NumberColumn("Créditos (RD$)", format="%.2f"),
+            "saldo_final": st.column_config.NumberColumn("Saldo Final (RD$)", format="%.2f"),
+        },
+        key=f"editor_{periodo_activo}"
+    )
+
+    df_calc = calcular_saldos(edited_df)
+    st.session_state.periodos_data[periodo_activo] = df_calc
+
+    total_debitos = df_calc["debitos"].sum()
+    total_creditos = df_calc["creditos"].sum()
+    diferencia_balanza = round(total_debitos - total_creditos, 2)
+
+    col_m1, col_m2, col_m3 = st.columns(3)
+    col_m1.metric("Total Débitos (RD$)", f"{total_debitos:,.2f}")
+    col_m2.metric("Total Créditos (RD$)", f"{total_creditos:,.2f}")
+    col_m3.metric("Diferencia Cuadre (RD$)", f"{diferencia_balanza:,.2f}")
+
+    if abs(diferencia_balanza) > 0.01:
+        st.error(f"Alerta de Auditoría ({periodo_activo}): Descuadre de RD$ {diferencia_balanza:,.2f} entre débitos y créditos.")
+    else:
+        st.success(f"Balanza {periodo_activo} cuadrada correctamente (Débitos = Créditos).")
+
+# ==============================================================================
+# CÁLCULOS CENTRALIZADOS PARA EL PERÍODO ACTIVO Y EL PERÍODO COMPARATIVO
+# ==============================================================================
+m_actual = calcular_metricas_periodo(df_calc, tasa_isr, tasa_activos, ant_actual, ret_actual)
+
+df_prev = st.session_state.periodos_data[periodo_comparativo]
+params_prev = st.session_state.periodos_params[periodo_comparativo]
+m_previo = calcular_metricas_periodo(df_prev, tasa_isr, tasa_activos, params_prev["anticipos"], params_prev["retenciones"])
+
+# ==============================================================================
+# TAB 2: ESTADOS FINANCIEROS (ANEXO A1 Y ANEXO B1)
+# ==============================================================================
+with tab_eeff:
+    col_esf, col_er = st.columns(2)
+
+    with col_esf:
+        st.subheader(f"Anexo A1: Estado de Situación Financiera ({periodo_activo})")
+        df_a1 = df_calc[df_calc["categoria"].isin([
+            "Activo Corriente", "Activo No Corriente",
+            "Pasivo Corriente", "Pasivo No Corriente", "Patrimonio"
+        ])][["anexo_ir2", "cuenta", "categoria", "saldo_final"]]
+        st.dataframe(df_a1, use_container_width=True, hide_index=True)
+
+        ecuacion_patrimonial = round(m_actual["total_activos"] - (m_actual["total_pasivos"] + m_actual["patrimonio_base"] + m_actual["utilidad_contable"]), 2)
+        st.metric("Total Activos (RD$)", f"{m_actual['total_activos']:,.2f}")
+        st.metric("Total Pasivos + Patrimonio + Resultado (RD$)", f"{(m_actual['total_pasivos'] + m_actual['patrimonio_base'] + m_actual['utilidad_contable']):,.2f}")
+        if abs(ecuacion_patrimonial) > 0.01:
+            st.warning(f"Diferencia en Ecuación Contable: RD$ {ecuacion_patrimonial:,.2f}")
+
+    with col_er:
+        st.subheader(f"Anexo B1: Estado de Resultados ({periodo_activo})")
+        df_b1 = df_calc[df_calc["categoria"].isin([
+            "Ingresos", "Costos", "Gastos Operativos", "Gastos Financieros", "Gastos No Deducibles"
+        ])][["anexo_ir2", "cuenta", "categoria", "saldo_final"]]
+        st.dataframe(df_b1, use_container_width=True, hide_index=True)
+
+        st.metric("Utilidad Bruta (RD$)", f"{m_actual['utilidad_bruta']:,.2f}")
+        st.metric("Utilidad Neta Contable Antes de ISR (RD$)", f"{m_actual['utilidad_contable']:,.2f}")
+
+# ==============================================================================
+# TAB 3: LIQUIDACIÓN DECLARACIÓN JURADA IR-2
+# ==============================================================================
+with tab_ir2:
+    st.subheader(f"Declaración Jurada Anual IR-2 | Período {periodo_activo}")
+    resumen_ir2_actual = construir_tabla_ir2(m_actual, tasa_isr, tasa_activos)
+    df_resumen_ir2 = pd.DataFrame(list(resumen_ir2_actual.items()), columns=["Casilla / Concepto IR-2", f"Valor {periodo_activo} (RD$)"])
+    st.table(df_resumen_ir2.style.format({f"Valor {periodo_activo} (RD$)": "{:,.2f}"}))
+
+# ==============================================================================
+# TAB 4: COMPARATIVO INTERANUAL (AÑO PREVIO VS AÑO ACTUAL)
+# ==============================================================================
+with tab_comp:
+    st.subheader(f"Análisis Comparativo Interanual: {periodo_comparativo} vs {periodo_activo}")
+
+    if df_prev["saldo_final"].abs().sum() == 0:
+        st.info(
+            f"El año previo **{periodo_comparativo}** se encuentra actualmente en **0.00** porque no se han cargado datos previos. "
+            f"En cuanto cargue el archivo del {periodo_comparativo} (o lo edite en la pestaña Balanza), las variaciones se recalcularán automáticamente."
+        )
+
+    df_comp_view = pd.merge(
+        df_calc[["codigo", "anexo_ir2", "cuenta", "categoria", "saldo_final"]].rename(columns={"saldo_final": f"Saldo {periodo_activo} (RD$)"}),
+        df_prev[["codigo", "saldo_final"]].rename(columns={"saldo_final": f"Saldo {periodo_comparativo} (RD$)"}),
+        on="codigo"
+    )
+    df_comp_view = df_comp_view[["codigo", "anexo_ir2", "cuenta", "categoria", f"Saldo {periodo_comparativo} (RD$)", f"Saldo {periodo_activo} (RD$)"]]
+    df_comp_view["Variación Absoluta (RD$)"] = df_comp_view[f"Saldo {periodo_activo} (RD$)"] - df_comp_view[f"Saldo {periodo_comparativo} (RD$)"]
+    df_comp_view["Variación (%)"] = np.where(
+        df_comp_view[f"Saldo {periodo_comparativo} (RD$)"] != 0,
+        (df_comp_view["Variación Absoluta (RD$)"] / df_comp_view[f"Saldo {periodo_comparativo} (RD$)"]) * 100.0,
+        np.where(df_comp_view[f"Saldo {periodo_activo} (RD$)"] != 0, 100.0, 0.0)
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric(f"Activos {periodo_comparativo}", f"RD$ {m_previo['total_activos']:,.2f}")
+    c2.metric(f"Activos {periodo_activo}", f"RD$ {m_actual['total_activos']:,.2f}", delta=f"{m_actual['total_activos'] - m_previo['total_activos']:,.2f}")
+    c3.metric(f"Ingresos {periodo_comparativo}", f"RD$ {m_previo['ingresos']:,.2f}")
+    c4.metric(f"Ingresos {periodo_activo}", f"RD$ {m_actual['ingresos']:,.2f}", delta=f"{m_actual['ingresos'] - m_previo['ingresos']:,.2f}")
+
     st.dataframe(
-        st.session_state["df_montos_det"],
+        df_comp_view.style.format({
+            f"Saldo {periodo_comparativo} (RD$)": "{:,.2f}",
+            f"Saldo {periodo_activo} (RD$)": "{:,.2f}",
+            "Variación Absoluta (RD$)": "{:,.2f}",
+            "Variación (%)": "{:+.2f}%"
+        }),
         use_container_width=True,
-        hide_index=True,
+        hide_index=True
     )
 
-with tab2:
-  st.subheader("Edición Libre en Línea — Estado de Situación (A1) y Resultados (B1)")
-  df_ed = st.data_editor(
-      st.session_state["df_cuentas"],
-      num_rows="dynamic",
-      use_container_width=True,
-      column_config={
-          "Estado_Destino": st.column_config.SelectboxColumn(
-              "Estado Financiero",
-              options=[
-                  "Estado de Situación (Anexo A1)",
-                  "Estado de Resultados (Anexo B1)",
-              ],
-              required=True,
-          ),
-          "Seccion": st.column_config.SelectboxColumn(
-              "Sección",
-              options=[
-                  "Activo Corriente",
-                  "Activo No Corriente",
-                  "Pasivo Corriente",
-                  "Pasivo No Corriente",
-                  "Patrimonio",
-                  "Ingresos",
-                  "Costos y Gastos",
-                  "Impuestos",
-              ],
-              required=True,
-          ),
-          "Monto": st.column_config.NumberColumn(
-              "Monto (RD$)", format="%.2f", required=True
-          ),
-      },
-      key="editor_full_a1_b1",
-  )
-  df_ed_val = df_ed[
-      pd.to_numeric(df_ed["Monto"], errors="coerce").fillna(0.0).abs() >= 0.01
-  ].copy()
-  st.session_state["df_cuentas"] = df_ed_val
+# ==============================================================================
+# TAB 5: REPORTE DE DICTAMEN FINAL, PRUEBAS FORENSES Y EXPORTACIÓN
+# ==============================================================================
+with tab_forense:
+    st.subheader("Hallazgos Automáticos de Auditoría Fiscal y Forense")
 
-  df_sit, df_res, res_calc = calcular_conciliacion_y_estados(df_ed_val)
-  c1, c2, c3, c4 = st.columns(4)
-  c1.metric("Total Activos (RD$)", f"{res_calc['total_activos']:,.2f}")
-  c2.metric(
-      "Pasivo + Patrimonio Conciliado (RD$)",
-      f"{res_calc['total_conc_ref']:,.2f}",
-  )
-  c3.metric("Ingresos Netos B1 (RD$)", f"{res_calc['ingresos_netos']:,.2f}")
-  c4.metric(
-      "Beneficio Antes ISR B1 (RD$)", f"{res_calc['utilidad_antes_isr']:,.2f}"
-  )
+    hallazgos = []
+    if abs(diferencia_balanza) > 0.01:
+        hallazgos.append(("ALTA", f"Descuadre en Balanza {periodo_activo}", f"Diferencia de RD$ {diferencia_balanza:,.2f} entre débitos y créditos."))
+    if m_actual["ingresos"] > 0 and (m_actual["gastos_no_ded"] / m_actual["ingresos"]) > 0.05:
+        hallazgos.append(("MEDIA", "Proporción elevada de Gastos No Deducibles", f"Los gastos no admitidos representan el {(m_actual['gastos_no_ded']/m_actual['ingresos'])*100:.2f}% de los ingresos."))
+    if m_actual["impuesto_activos"] > m_actual["isr_liquidado"] and m_actual["ingresos"] > 0:
+        hallazgos.append(("MEDIA", "Tributación por Impuesto a los Activos", "El 1% de activos supera el ISR liquidado; verificar activos exentos o pérdidas trasladables."))
+    if m_actual["activo_cte"] < m_actual["pasivo_cte"] and m_actual["pasivo_cte"] > 0:
+        hallazgos.append(("INFORMATIVA", "Razón Corriente menor a 1.0", "Los pasivos corrientes superan los activos corrientes (riesgo de liquidez)."))
 
-  st.markdown("#### Estado de Situación Financiera (Anexo A1)")
-  st.dataframe(df_sit, use_container_width=True, hide_index=True)
+    if not hallazgos:
+        st.success("No se detectaron alertas críticas de cuadre o inconsistencias fiscales en los saldos actuales.")
+    else:
+        st.dataframe(pd.DataFrame(hallazgos, columns=["Severidad", "Hallazgo", "Detalle Técnico"]), use_container_width=True, hide_index=True)
 
-  st.markdown("#### Estado de Resultados (Anexo B1)")
-  st.dataframe(df_res, use_container_width=True, hide_index=True)
+    st.divider()
+    st.subheader("Reporte de Dictamen Final Oficial ICPARD")
 
-with tab3:
-  st.subheader("Catálogo Maestro NIIF / NIC, Auxiliares Requeridos y Saldos")
-  with get_db_connection() as conn_c:
-    init_db(conn_c)
-    df_cat = pd.read_sql_query(
-        """
-            SELECT id_cuenta, codigo_cuenta, nombre_cuenta, estado_financiero,
-                   rubro_principal, requiere_nota, norma_niif_aplicable,
-                   requiere_auxiliar, tipo_auxiliar_requerido,
-                   descripcion_nota_revelacion, saldo_actual
-            FROM cuentas_estados_financieros
-            ORDER BY codigo_cuenta
-            """,
-        conn_c,
-    )
-
-  col_f1, col_f2, col_f3 = st.columns([2, 2, 1])
-  with col_f1:
-    rubro_sel = st.selectbox(
-        "Filtrar por Rubro Principal",
-        options=[
-            "Todos",
-            "Activo Corriente",
-            "Activo No Corriente",
-            "Pasivo Corriente",
-            "Pasivo No Corriente",
-        ],
-    )
-  with col_f2:
-    filtro_txt = st.text_input(
-        "Buscar por código, cuenta o norma (ej. NIC 16, NIIF 9, 2103)"
-    )
-  with col_f3:
-    solo_con_saldo = st.checkbox("Solo saldo >= 0.01", value=False)
-
-  df_view = df_cat.copy()
-  if rubro_sel != "Todos":
-    df_view = df_view[df_view["rubro_principal"] == rubro_sel]
-  if filtro_txt.strip():
-    q = filtro_txt.strip().lower()
-    mask = (
-        df_view["codigo_cuenta"].str.lower().str.contains(q, na=False)
-        | df_view["nombre_cuenta"].str.lower().str.contains(q, na=False)
-        | df_view["norma_niif_aplicable"].str.lower().str.contains(q, na=False)
-    )
-    df_view = df_view[mask]
-  if solo_con_saldo:
-    df_view = df_view[df_view["saldo_actual"].abs() >= 0.01]
-
-  df_view["requiere_nota"] = df_view["requiere_nota"].astype(bool)
-  df_view["requiere_auxiliar"] = df_view["requiere_auxiliar"].astype(bool)
-
-  df_cat_edit = st.data_editor(
-      df_view,
-      num_rows="dynamic",
-      use_container_width=True,
-      hide_index=True,
-      column_config={
-          "id_cuenta": st.column_config.NumberColumn("ID", disabled=True),
-          "codigo_cuenta": st.column_config.TextColumn("Código"),
-          "nombre_cuenta": st.column_config.TextColumn("Nombre de Cuenta"),
-          "estado_financiero": st.column_config.TextColumn(
-              "Estado Financiero"
-          ),
-          "rubro_principal": st.column_config.SelectboxColumn(
-              "Rubro",
-              options=[
-                  "Activo Corriente",
-                  "Activo No Corriente",
-                  "Pasivo Corriente",
-                  "Pasivo No Corriente",
-              ],
-          ),
-          "requiere_nota": st.column_config.CheckboxColumn("Req. Nota"),
-          "norma_niif_aplicable": st.column_config.TextColumn("Norma NIIF/NIC"),
-          "requiere_auxiliar": st.column_config.CheckboxColumn("Req. Auxiliar"),
-          "tipo_auxiliar_requerido": st.column_config.TextColumn(
-              "Auxiliar Requerido"
-          ),
-          "descripcion_nota_revelacion": st.column_config.TextColumn(
-              "Guía Revelación Nota"
-          ),
-          "saldo_actual": st.column_config.NumberColumn(
-              "Saldo (RD$)", format="%.2f"
-          ),
-      },
-      key="editor_full_catalogo_niif",
-  )
-
-  if st.button("💾 Guardar Catálogo NIIF en SQLite", type="primary"):
-    with get_db_connection() as conn_c:
-      cur_c = conn_c.cursor()
-      for _, r in df_cat_edit.iterrows():
-        cod = str(r.get("codigo_cuenta") or "").strip()
-        if not cod:
-          continue
-        cur_c.execute(
-            """
-                    INSERT INTO cuentas_estados_financieros
-                        (codigo_cuenta, nombre_cuenta, estado_financiero, rubro_principal,
-                         requiere_nota, norma_niif_aplicable, requiere_auxiliar,
-                         tipo_auxiliar_requerido, descripcion_nota_revelacion, saldo_actual, actualizado_en)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                    ON CONFLICT(codigo_cuenta) DO UPDATE SET
-                        nombre_cuenta = excluded.nombre_cuenta,
-                        estado_financiero = excluded.estado_financiero,
-                        rubro_principal = excluded.rubro_principal,
-                        requiere_nota = excluded.requiere_nota,
-                        norma_niif_aplicable = excluded.norma_niif_aplicable,
-                        requiere_auxiliar = excluded.requiere_auxiliar,
-                        tipo_auxiliar_requerido = excluded.tipo_auxiliar_requerido,
-                        descripcion_nota_revelacion = excluded.descripcion_nota_revelacion,
-                        saldo_actual = excluded.saldo_actual,
-                        actualizado_en = CURRENT_TIMESTAMP
-                    """,
-            (
-                cod,
-                str(r.get("nombre_cuenta") or "").strip(),
-                str(
-                    r.get("estado_financiero")
-                    or "Estado de Situación Financiera"
-                ).strip(),
-                str(r.get("rubro_principal") or "Activo Corriente").strip(),
-                1 if bool(r.get("requiere_nota", True)) else 0,
-                str(r.get("norma_niif_aplicable") or "NIC 1").strip(),
-                1 if bool(r.get("requiere_auxiliar", True)) else 0,
-                str(
-                    r.get("tipo_auxiliar_requerido") or "Auxiliar General"
-                ).strip(),
-                str(r.get("descripcion_nota_revelacion") or "").strip(),
-                float(r.get("saldo_actual") or 0.0),
-            ),
+    col_d1, col_d2, col_d3 = st.columns(3)
+    with col_d1:
+        fecha_cierre_txt = st.text_input("Fecha de Cierre del Balance:", value=f"31 de diciembre de {periodo_activo}")
+        registro_icpard_txt = st.text_input("Número de Registro en el ICPARD:", value="")
+    with col_d2:
+        socio_encargo_txt = st.text_input("Socio del Encargo:", value="Lic. Pedro Baldera Rondón, CPA, AFA")
+        escenario_720 = st.selectbox(
+            "Anexo 1 — NIA 720 (Otra Información):",
+            [
+                "Recibidas previamente a la emisión del informe",
+                "Recibidas parcialmente previo a la emisión",
+                "No recibidas previo a la emisión",
+                "No existe Otra Información"
+            ]
         )
-      conn_c.commit()
-    st.success("Catálogo NIIF guardado en SQLite.")
-    st.rerun()
+    with col_d3:
+        asunto_desc_in = st.text_input("Asunto Clave — Descripción del asunto:", value="Conciliación contable-fiscal (Anexo B1 / IR-2) y reconocimiento de ingresos y activos.")
+        asunto_just_in = st.text_input("Asunto Clave — Por qué fue de mayor importancia:", value="Materialidad y efecto potencial en la determinación de la renta neta imponible e impuesto determinado.")
+        asunto_trat_in = st.text_input("Asunto Clave — Cómo fue tratado en la auditoría:", value="Pruebas sustantivas sobre registros, verificación de partidas y conciliación con las bases fiscales vigentes.")
 
-with tab4:
-  st.subheader("Notas a los Estados Financieros — Edición, Alta, Borrado y Guardado")
-  with get_db_connection() as conn_n:
-    init_db(conn_n)
-    df_n_db = pd.read_sql_query(
-        "SELECT * FROM notas_financieras_autonomas ORDER BY numero_nota",
-        conn_n,
+    dictamen_final_texto = construir_dictamen_02_completo(
+        empresa=empresa,
+        rnc=rnc,
+        periodo_actual=periodo_activo,
+        fecha_cierre_texto=fecha_cierre_txt,
+        m_act=m_actual,
+        socio_encargo=socio_encargo_txt,
+        registro_icpard=registro_icpard_txt if registro_icpard_txt.strip() else "[número de registro en el ICPARD]",
+        asunto_desc=asunto_desc_in,
+        asunto_just=asunto_just_in,
+        asunto_trat=asunto_trat_in,
+        escenario_nia720=escenario_720
     )
 
-  df_n_ed = df_n_db.copy()
-  df_n_ed["borrar"] = False
-  df_n_ed["conciliado"] = df_n_ed["conciliado"].astype(bool)
+    st.text_area("Vista Previa — Reporte de Dictamen Final:", value=dictamen_final_texto, height=340)
 
-  res_n = st.data_editor(
-      df_n_ed,
-      num_rows="dynamic",
-      use_container_width=True,
-      hide_index=True,
-      column_config={
-          "id": st.column_config.NumberColumn("ID", disabled=True),
-          "numero_nota": st.column_config.NumberColumn("No. Nota", step=1),
-          "codigo_nota": st.column_config.TextColumn("Código"),
-          "titulo_nota": st.column_config.TextColumn("Título de la Nota"),
-          "cuentas_vinculadas": st.column_config.TextColumn(
-              "Cuentas / Casillas"
-          ),
-          "contenido_nota": st.column_config.TextColumn(
-              "Detalle / Revelación"
-          ),
-          "total_debito": st.column_config.NumberColumn(
-              "Débito", format="%.2f"
-          ),
-          "total_credito": st.column_config.NumberColumn(
-              "Crédito", format="%.2f"
-          ),
-          "saldo_neto": st.column_config.NumberColumn(
-              "Saldo Neto", format="%.2f"
-          ),
-          "conciliado": st.column_config.CheckboxColumn("Conciliado"),
-          "diferencia": st.column_config.NumberColumn(
-              "Diferencia", format="%.2f"
-          ),
-          "borrar": st.column_config.CheckboxColumn("Borrar"),
-      },
-      key="editor_full_notas",
-  )
-
-  if st.button("💾 Guardar Cambios en Notas", type="primary"):
-    with get_db_connection() as conn_n:
-      cur_n = conn_n.cursor()
-      for _, r in res_n.iterrows():
-        n_num = r.get("numero_nota")
-        if pd.isna(n_num) or int(n_num) <= 0:
-          continue
-        n_int = int(n_num)
-        if bool(r.get("borrar", False)):
-          cur_n.execute(
-              "DELETE FROM notas_financieras_autonomas WHERE numero_nota = ?",
-              (n_int,),
-          )
-        else:
-          deb_n = float(r.get("total_debito") or 0.0)
-          crd_n = float(r.get("total_credito") or 0.0)
-          sld_n = float(r.get("saldo_neto") or (deb_n - crd_n))
-          cur_n.execute(
-              """
-                        INSERT INTO notas_financieras_autonomas
-                            (numero_nota, codigo_nota, titulo_nota, cuentas_vinculadas, contenido_nota,
-                             total_debito, total_credito, saldo_neto, conciliado, diferencia, actualizado_en)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                        ON CONFLICT(numero_nota) DO UPDATE SET
-                            codigo_nota = excluded.codigo_nota,
-                            titulo_nota = excluded.titulo_nota,
-                            cuentas_vinculadas = excluded.cuentas_vinculadas,
-                            contenido_nota = excluded.contenido_nota,
-                            total_debito = excluded.total_debito,
-                            total_credito = excluded.total_credito,
-                            saldo_neto = excluded.saldo_neto,
-                            conciliado = excluded.conciliado,
-                            diferencia = excluded.diferencia,
-                            actualizado_en = CURRENT_TIMESTAMP
-                        """,
-              (
-                  n_int,
-                  str(r.get("codigo_nota") or f"NOTA-{n_int:02d}").strip(),
-                  str(
-                      r.get("titulo_nota") or f"Nota {n_int}. Revelación"
-                  ).strip(),
-                  str(r.get("cuentas_vinculadas") or "").strip(),
-                  str(r.get("contenido_nota") or "").strip(),
-                  deb_n,
-                  crd_n,
-                  sld_n,
-                  1 if bool(r.get("conciliado", True)) else 0,
-                  float(r.get("diferencia") or 0.0),
-              ),
-          )
-      conn_n.commit()
-    st.success("Notas actualizadas en SQLite.")
-    st.rerun()
-
-with tab5:
-  st.subheader("Cuadre Integral, Exportación Excel/Word e Historial")
-  df_sit_f, df_res_f, res_f = calcular_conciliacion_y_estados(
-      st.session_state["df_cuentas"]
-  )
-  with get_db_connection() as conn_h:
-    df_notas_actuales = pd.read_sql_query(
-        "SELECT * FROM notas_financieras_autonomas ORDER BY numero_nota",
-        conn_h,
-    )
-    df_cat_actual = pd.read_sql_query(
-        "SELECT * FROM cuentas_estados_financieros ORDER BY codigo_cuenta",
-        conn_h,
-    )
-    df_hist = pd.read_sql_query(
-        """
-        SELECT id, rnc, razon_social, periodo, modelo_informe, cpa_nombre, fecha_creacion
-        FROM auditorias ORDER BY id DESC
-        """,
-        conn_h,
+    st.divider()
+    st.subheader("Generación de Informe Integral (Período Individual o Comparativo)")
+    tipo_informe = st.radio(
+        "Seleccione el alcance del informe:",
+        [f"Informe Individual ({periodo_activo})", f"Informe Comparativo ({periodo_comparativo} vs {periodo_activo})"],
+        horizontal=True
     )
 
-  cuadre_df = pd.DataFrame([
-      {
-          "Control": "Balance Conciliado (A = P + Patrimonio Ref.)",
-          "Activos_RD": res_f["total_activos"],
-          "Pasivo_Patrimonio_RD": res_f["total_conc_ref"],
-          "Diferencia_RD": res_f["diferencia_conc_ref"],
-          "Estado": (
-              "CUADRADO (6,418,105.79)"
-              if abs(res_f["diferencia_conc_ref"]) < 0.01
-              else "REVISAR"
-          ),
-      },
-      {
-          "Control": "Anexo A1 DGII (Activos vs Casillas 7 + 10)",
-          "Activos_RD": res_f["total_activos"],
-          "Pasivo_Patrimonio_RD": res_f["total_pas_pat_a1"],
-          "Diferencia_RD": res_f["diferencia_a1"],
-          "Estado": (
-              "CUADRADO" if abs(res_f["diferencia_a1"]) < 0.01 else "DIFERENCIA A1"
-          ),
-      },
-  ])
-  st.dataframe(cuadre_df, use_container_width=True, hide_index=True)
+    incluir_comparativo = "Comparativo" in tipo_informe
+    texto_informe = generar_informe_texto(
+        empresa,
+        rnc,
+        periodo_activo,
+        periodo_comparativo,
+        m_actual,
+        m_previo if incluir_comparativo else None,
+        dictamen_final_txt=dictamen_final_texto
+    )
 
-  meta_exp = {
-      "rnc": rnc_in,
-      "razon_social": razon_in,
-      "periodo": periodo_in,
-      "cpa_nombre": cpa_nombre,
-      "cpa_exequatur": cpa_exequatur,
-      "cpa_icpard": cpa_icpard,
-      "firma_auditoria": firma_aud,
-  }
+    st.text_area("Vista Previa del Informe Ejecutivo + Dictamen Final:", value=texto_informe, height=280)
 
-  col_e1, col_e2, col_e3 = st.columns(3)
-  with col_e1:
-    if st.button("💾 Guardar Expediente Completo en BD", type="primary"):
-      with get_db_connection() as conn_g:
-        init_db(conn_g)
-        conn_g.execute(
-            """
-                    INSERT INTO auditorias
-                        (rnc, razon_social, periodo, modelo_informe, cpa_nombre,
-                         cpa_exequatur, cpa_icpard, datos_json, auxiliares_json,
-                         notas_json, anexos_json, fecha_creacion)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-            (
-                rnc_in,
-                razon_in,
-                periodo_in,
-                modelo_sel,
-                cpa_nombre,
-                cpa_exequatur,
-                cpa_icpard,
-                st.session_state["df_cuentas"].to_json(orient="records"),
-                "[]",
-                df_notas_actuales.to_json(orient="records"),
-                json.dumps(st.session_state["anexos_fiscales"]),
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            ),
+    col_dl1, col_dl2, col_dl3 = st.columns(3)
+    with col_dl1:
+        st.download_button(
+            label="Descargar Reporte de Dictamen Final (.txt)",
+            data=dictamen_final_texto.encode("utf-8"),
+            file_name=f"Reporte_Dictamen_Final_BASA_{rnc}_{periodo_activo}.txt",
+            mime="text/plain"
         )
-        conn_g.commit()
-      st.success("Expediente guardado.")
-      st.rerun()
-
-  with col_e2:
-    xl_b = generar_excel_completo(
-        meta_exp,
-        df_sit_f,
-        df_res_f,
-        df_notas_actuales,
-        df_cat_actual,
-        st.session_state["anexos_fiscales"],
-    )
-    st.download_button(
-        label="📥 Descargar Excel (.xlsx)",
-        data=xl_b,
-        file_name=f"BASA_Full_App_{rnc_in}_{periodo_in}.xlsx",
-        mime=(
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        ),
-        use_container_width=True,
-    )
-
-  with col_e3:
-    wd_b = generar_word_completo(
-        meta_exp, df_sit_f, df_res_f, df_notas_actuales, modelo_sel
-    )
-    st.download_button(
-        label="📥 Descargar Informe y EEFF Word (.docx)",
-        data=wd_b,
-        file_name=f"BASA_Full_Informe_{rnc_in}_{periodo_in}.docx",
-        mime=(
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        ),
-        use_container_width=True,
-    )
-
-  st.divider()
-  st.subheader("Historial de Expedientes Guardados")
-  if not df_hist.empty:
-    st.dataframe(df_hist, use_container_width=True, hide_index=True)
-  else:
-    st.info("Aún no hay expedientes guardados en el historial.")
+    with col_dl2:
+        st.download_button(
+            label="Descargar Informe Integral (.txt)",
+            data=texto_informe.encode("utf-8"),
+            file_name=f"Informe_Auditoria_BASA_{rnc}_{periodo_activo}.txt",
+            mime="text/plain"
+        )
+    with col_dl3:
+        excel_bytes = generar_excel_multiperiodo(
+            st.session_state.periodos_data,
+            empresa,
+            rnc,
+            periodo_activo,
+            periodo_comparativo,
+            tasa_isr,
+            tasa_activos,
+            st.session_state.periodos_params,
+            texto_informe
+        )
+        st.download_button(
+            label="Descargar Papel de Trabajo Multi-Período (.xlsx)",
+            data=excel_bytes,
+            file_name=f"BASA_IR2_Multiperiodo_{rnc}_{periodo_comparativo}_vs_{periodo_activo}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
